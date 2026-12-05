@@ -1,57 +1,61 @@
 # SayTTS
 
-把你对着麦克风说的话转成文字，再用选好的声音念出来，送到直播或语音软件里。同时提供一个可以加进 OBS 的字幕页。
+把麦克风里说的话转成文字，再用选好的声音念出来，送进直播或语音软件，同时提供 OBS 字幕页。
 
-转写由 [Fish Audio](https://fish.audio) 提供，需要你自己的 API key。朗读可以用 Fish Audio，也可以改用 Google 的 Gemini TTS。
+转写使用 [Fish Audio](https://fish.audio)，朗读可选 Fish Audio 或 Gemini TTS。
 
-## 下载安装
+## 安装
 
-在 [Releases](../../releases) 下载对应系统的文件：
+在 [Releases](../../releases) 下载对应系统的安装包：
 
 | 系统 | 文件 |
 | --- | --- |
 | macOS（Apple 芯片） | `*_macos_arm64.dmg` |
 | macOS（Intel） | `*_macos_x64.dmg` |
-| Windows | `*_windows_x64-setup.exe`，或免安装的 `*_portable.exe` |
+| Windows | `*_windows_x64-setup.exe` 或免安装的 `*_portable.exe` |
 | Linux | `*.AppImage`、`*.deb` 或 `*.rpm` |
 
-安装包没有签名，第一次打开可能被系统拦下：
+## 准备 Fish Audio
 
-- macOS 提示“已损坏”或“无法验证开发者”：在终端执行 `xattr -dr com.apple.quarantine /Applications/SayTTS.app`
-- Windows 弹出 SmartScreen：点“更多信息”→“仍要运行”
+转写一定会用到 Fish Audio，所以先准备好它的 API key：
+
+1. 注册 [Fish Audio](https://fish.audio) 账号，在 API 页面充值。
+2. 在 [API Keys](https://fish.audio/app/api-keys/) 页面创建一个 key。
+3. 第一次打开 SayTTS 时填入这个 key。
+
+用 Fish Audio 朗读时，除了内置的几个声音，你在 Fish Audio 上创建的声音也会出现在声音列表里。
 
 ## 使用
 
-1. 第一次打开时填入 Fish Audio 的 API key。
-2. 在设置里选择麦克风和直播输出设备。
-3. 选一个声音，点开始，然后说话。
+1. 在设置里选择麦克风，以及朗读声音要送去的“直播输出”设备。
+2. 选一个声音，可以先点试听。
+3. 点开始，然后说话。说完的句子会被转成文字并朗读出来。
+4. 不方便说话时，可以在底部输入框打字，按回车朗读。
 
-想让直播软件或语音软件收到朗读的声音，需要一个虚拟声卡：macOS 可用 [BlackHole](https://github.com/ExistentialAudio/BlackHole)，Windows 可用 [VB-CABLE](https://vb-audio.com/Cable/)。把“直播输出”设为虚拟声卡，再在直播或语音软件里把它选作麦克风。
+### 接入直播或语音软件
 
-不说话时也可以在底部输入框打字，回车朗读。
+直播和语音软件只能从“麦克风”收声，所以需要一个虚拟声卡把朗读的声音转过去：
+
+- macOS：安装 [BlackHole](https://github.com/ExistentialAudio/BlackHole)
+- Windows：安装 [VB-CABLE](https://vb-audio.com/Cable/)
+
+在 SayTTS 里把“直播输出”设为这个虚拟声卡，再在直播或语音软件里把它选作麦克风。
 
 ### OBS 字幕
 
-在设置的“字幕页”里复制地址，在 OBS 里添加“浏览器”来源并粘贴这个地址。
+在 SayTTS 设置的“字幕页”里复制地址，在 OBS 里添加一个“浏览器”来源，把地址粘贴进去。
 
-### 用 Gemini 朗读
+## 用 Gemini 朗读
 
-Gemini TTS 通过 Google Cloud 的 Agent Platform 调用，费用和配额记在你自己的 Google Cloud 项目上。它不用 AI Studio 的 API key，因为 AI Studio 上 Gemini TTS 每天只能调用 100 次，不够直播用。
+Gemini 通过 Google Cloud 调用，费用记在你自己的项目上。
 
-准备工作，在 [Google Cloud 控制台](https://console.cloud.google.com) 里完成：
+1. 在 [Google Cloud 控制台](https://console.cloud.google.com) 选一个已绑定结算账号的项目，启用 Agent Platform API（`aiplatform.googleapis.com`）。
+2. 安装 [gcloud](https://cloud.google.com/sdk/docs/install)，在终端运行下面的命令，并在浏览器里完成授权：
 
-1. 选一个项目（或新建一个），给它绑定结算账号。
-2. 在“API 和服务”里启用 Agent Platform API（`aiplatform.googleapis.com`）。
-3. 确认你的账号在这个项目里有 Agent Platform 用户（`roles/aiplatform.user`）或更高的权限。项目所有者默认就有。
+   ```bash
+   gcloud auth application-default login
+   ```
 
-SayTTS 借用 [gcloud](https://cloud.google.com/sdk/docs/install) 的登录，所以还要在电脑上装好 gcloud，然后在终端运行：
+3. 在 SayTTS 设置里把“朗读平台”换成 Gemini，点“用 gcloud 登录”，填写项目 ID，区域选离你近的美国或欧洲。
 
-```bash
-gcloud auth application-default login
-```
-
-在浏览器里登录并同意授权后，回到 SayTTS 的设置，把“朗读平台”换成 Gemini，在“Google Cloud”一栏点“用 gcloud 登录”，再填写项目 ID。gcloud 记着默认项目的话，项目 ID 会自动填上。
-
-区域默认是美国。按 Google 的文档，流式合成用美国或欧洲区域比“全球”出声更快，选离你近的那个。
-
-调用次数由项目的配额决定，没有 AI Studio 那样每天 100 次的限制。可以在控制台的“IAM 和管理 → 配额和系统限制”里搜索 `tts` 查看，遇到频繁的 429 错误可以在那里申请提高。
+如果经常遇到 429 错误，可以在控制台的“IAM 和管理 → 配额和系统限制”里搜索 `tts`，申请提高配额。
