@@ -3418,7 +3418,7 @@ dependencies = [
 
 [[package]]
 name = "saytts"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "saytts-core",
@@ -3432,7 +3432,7 @@ dependencies = [
 
 [[package]]
 name = "saytts-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
