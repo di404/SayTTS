@@ -38,7 +38,7 @@
   <section id="scroller" class="feed">
     <div id="setup" class="setup" hidden>
       <p id="setup-text"></p>
-      <button id="setup-go" class="primary" type="button">填写</button>
+      <button id="setup-go" class="primary" type="button">去设置</button>
     </div>
     <ol id="log" class="log"></ol>
     <p id="interim" class="interim"></p>
@@ -107,6 +107,7 @@
 
     <h2>声音</h2>
     <div class="group">
+      <div id="tts-provider-box" class="field" hidden><label for="tts_provider">朗读平台</label><select id="tts_provider"></select></div>
       <div class="field">
         <label for="voice">声音</label><select id="voice"></select>
         <button id="preview" type="button">试听</button>
@@ -114,6 +115,27 @@
       <div class="field"><label for="model">模型</label><select id="model"></select></div>
       <div class="field"><label for="vocabulary">专有名词</label><input id="vocabulary" placeholder="例：会话，弹幕" spellcheck="false"></div>
     </div>
+
+    <section id="google-box" hidden>
+      <h2>Google Cloud</h2>
+      <div class="group">
+        <div class="field">
+          <span class="name">账号</span>
+          <span id="g-account" class="account"></span>
+          <button id="g-gcloud" type="button">用 gcloud 登录</button>
+          <button id="g-logout" type="button">退出</button>
+        </div>
+        <div class="field"><label for="gcp_project">项目 ID</label><input id="gcp_project" placeholder="例：my-project-123" spellcheck="false"></div>
+        <div class="field">
+          <label for="gcp_location">区域</label>
+          <select id="gcp_location">
+            <option value="us">美国</option>
+            <option value="eu">欧洲</option>
+            <option value="global">全球</option>
+          </select>
+        </div>
+      </div>
+    </section>
 
     <h2>字幕页</h2>
     <div class="group">
@@ -129,7 +151,6 @@
         <!-- 每个正在用的平台一行 API key，由 main.js 生成在这里 -->
         <div id="proxy-field" class="field"><label for="proxy">代理</label><input id="proxy" placeholder="系统代理" spellcheck="false"></div>
         <div class="field"><label for="port">字幕端口</label><input id="port" class="num" type="number" min="1024" max="65535"></div>
-        <div id="tts-provider-box" class="field" hidden><label for="tts_provider">朗读平台</label><select id="tts_provider"></select></div>
         <div id="stt-provider-box" class="field" hidden><label for="stt_provider">转写平台</label><select id="stt_provider"></select></div>
       </div>
     </details>

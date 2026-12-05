@@ -393,6 +393,8 @@ h2 { margin: 16px 4px 6px; font-size: 12px; font-weight: 600; color: var(--muted
 .field > input[type="checkbox"] { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 .field > input.key { text-align: center; cursor: pointer; }
 .field > #overlay { color: var(--muted); }
+.field > .account { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.field > .account.off { color: var(--muted); }
 .unit { color: var(--muted); }
 .seg { display: inline-flex; flex: none; padding: 2px; border-radius: 8px; background: var(--sunk); }
 .seg button { border: 0; background: transparent; border-radius: 6px; padding: 3px 14px; color: var(--muted); }

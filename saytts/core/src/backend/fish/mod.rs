@@ -6,9 +6,9 @@ mod voices;
 
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 
-use super::{Creds, Provider, SttSpec, TtsSpec};
+use super::{Auth, AuthKind, Creds, Provider, SttSpec, TtsSpec};
 use crate::net::{HttpKit, describe};
 
 const API: &str = "https://api.fish.audio";
@@ -17,7 +17,7 @@ const WS_URL: &str = "wss://api.fish.audio/v1/asr/realtime";
 pub const PROVIDER: Provider = Provider {
     id: "fish",
     name: "Fish Audio",
-    key_env: "FISH_API_KEY",
+    auth: AuthKind::Key { env: "FISH_API_KEY" },
     tts: Some(TtsSpec { models: &tts::MODELS, voices: &voices::VOICES, build: |c| Ok(Arc::new(Fish::new(c)?)) }),
     stt: Some(SttSpec { build: |c| Ok(Arc::new(Fish::new(c)?)) }),
 };
@@ -31,7 +31,8 @@ struct Fish {
 
 impl Fish {
     fn new(c: &Creds) -> Result<Self> {
-        let key = c.key.trim();
+        let Auth::Key(key) = &c.auth else { bail!("Fish Audio 要用 API key") };
+        let key = key.trim();
         ensure!(!key.is_empty(), "没有 Fish Audio API key");
         Ok(Self { http: c.http.clone(), key: key.into() })
     }

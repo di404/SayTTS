@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! 桌面外壳：设置、API key、按键说话快捷键、OBS 字幕页。
+//! 桌面外壳：设置、API key 和 Google 登录、按键说话快捷键、OBS 字幕页。
 //! 采集、转写、朗读、播放都在 saytts-core 里，界面只负责显示和改设置。
 
 use std::{
@@ -18,8 +18,9 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::sync::mpsc;
 use saytts_core::{
     audio::{self, DeviceInfo},
-    backend::{self, Creds, PresetVoice, Provider, ProviderInfo},
+    backend::{self, Auth, AuthKind, Creds, PresetVoice, Provider, ProviderInfo},
     endpointer::Mode,
+    google::{self, TokenCache, Tokens},
     net::HttpKit,
     overlay::Overlay,
     pipeline::{Config, Event, Input, Pipeline, Sink},
@@ -63,6 +64,10 @@ struct Settings {
     vocabulary: Vec<String>,
     proxy: String,
     overlay_port: u16,
+    /// Gemini 走的 Google Cloud 项目 ID
+    gcp_project: String,
+    /// Gemini 调用的区域：us / eu / global
+    gcp_location: String,
 }
 
 impl Default for Settings {
@@ -84,6 +89,8 @@ impl Default for Settings {
             vocabulary: Vec::new(),
             proxy: String::new(),
             overlay_port: 7788,
+            gcp_project: String::new(),
+            gcp_location: backend::gemini::LOCATIONS[0].into(),
         }
     }
 }
@@ -105,27 +112,37 @@ impl Settings {
         if self.monitor_muted { 0.0 } else { self.monitor_volume }
     }
     /// 改了这些要重启链路；只改声音或监听音量不用。
-    #[allow(clippy::type_complexity)]
-    fn restart_part(&self) -> (&str, &str, &str, bool, &str, u32, u32, &[String], &str, &str, &str) {
-        (
-            &self.input,
-            &self.output,
-            &self.monitor,
-            self.echo_gate,
-            &self.mode,
-            self.gate_ms,
-            self.max_s,
-            &self.vocabulary,
-            &self.proxy,
-            self.tts_provider().id,
-            self.stt_provider().id,
-        )
+    fn restart_part(&self) -> RestartPart<'_> {
+        let gemini = self.providers_in_use().iter().any(|p| matches!(p.auth, AuthKind::Google));
+        RestartPart {
+            devices: (&self.input, &self.output, &self.monitor),
+            echo_gate: self.echo_gate,
+            mode: &self.mode,
+            timing: (self.gate_ms, self.max_s),
+            vocabulary: &self.vocabulary,
+            proxy: &self.proxy,
+            providers: (self.tts_provider().id, self.stt_provider().id),
+            gcp: gemini.then_some((&self.gcp_project, &self.gcp_location)),
+        }
     }
     /// 正在用的平台，去重。
     fn providers_in_use(&self) -> Vec<&'static Provider> {
         let (t, s) = (self.tts_provider(), self.stt_provider());
         if t.id == s.id { vec![t] } else { vec![t, s] }
     }
+}
+
+#[derive(PartialEq)]
+struct RestartPart<'a> {
+    devices: (&'a str, &'a str, &'a str),
+    echo_gate: bool,
+    mode: &'a str,
+    timing: (u32, u32),
+    vocabulary: &'a [String],
+    proxy: &'a str,
+    providers: (&'a str, &'a str),
+    /// 用 Gemini 时的项目和区域；不用时它们变了不用重启
+    gcp: Option<(&'a str, &'a str)>,
 }
 
 struct AppState {
@@ -147,6 +164,12 @@ struct AppState {
     key_dir: PathBuf,
     /// 每个平台的 key 和来源（"saved" / "env"）。保存的优先；没有就用平台的环境变量。
     keys: Mutex<HashMap<&'static str, (String, &'static str)>>,
+    /// 导入的 OAuth 客户端（桌面应用类型），用浏览器登录 Google 时用
+    /// Google 登录（含 refresh token）。和 key 一样单独存文件、不发给界面
+    google_login: Mutex<Option<google::Login>>,
+    /// 换来的 access token，登录不变时各次建后端共用；换了登录就换一个新的
+    token_cache: Mutex<Arc<TokenCache>>,
+    /// 正在等浏览器登录的任务。再点一次登录时取消它
     overlay: Mutex<Option<Overlay>>,
     overlay_error: Mutex<Option<String>>,
     hotkey: Mutex<Option<Shortcut>>,
@@ -159,8 +182,8 @@ struct Snapshot {
     /// 当前朗读平台上选的模型和声音
     voice: VoiceConfig,
     providers: Vec<ProviderInfo>,
-    /// 正在用的平台的 key 状态
-    keys: Vec<KeyInfo>,
+    /// 正在用的平台的认证状态
+    auth: Vec<AuthInfo>,
     running: bool,
     want: bool,
     waiting: Option<String>,
@@ -175,29 +198,29 @@ struct Snapshot {
 }
 
 #[derive(Serialize)]
-struct KeyInfo {
+struct AuthInfo {
     provider: &'static str,
     name: &'static str,
+    /// "key" / "google"
+    kind: &'static str,
+    /// 认证齐了：有 key；或者登录了 Google 并填了项目
+    ready: bool,
+    /// key 平台：读哪个环境变量
     key_env: &'static str,
-    /// "saved" / "env"；没有 key 是 None
+    /// key 平台："saved" / "env"；没有 key 是 None
     source: Option<&'static str>,
+    /// Google 平台：是否已登录
+    signed_in: bool,
 }
 
 fn snapshot_of(s: &AppState) -> Snapshot {
     let settings = s.settings.lock().unwrap().clone();
     let tts = settings.tts_provider().tts.as_ref().expect("朗读平台");
-    let keys = {
-        let k = s.keys.lock().unwrap();
-        settings
-            .providers_in_use()
-            .into_iter()
-            .map(|p| KeyInfo { provider: p.id, name: p.name, key_env: p.key_env, source: k.get(p.id).map(|(_, src)| *src) })
-            .collect()
-    };
+    let auth = settings.providers_in_use().into_iter().map(|p| auth_info(s, &settings, p)).collect();
     Snapshot {
         voice: settings.voice_config(),
         providers: backend::PROVIDERS.iter().map(Provider::info).collect(),
-        keys,
+        auth,
         voices: tts.voices.to_vec(),
         models: tts.models.to_vec(),
         settings,
@@ -212,12 +235,53 @@ fn snapshot_of(s: &AppState) -> Snapshot {
     }
 }
 
+fn auth_info(s: &AppState, settings: &Settings, p: &'static Provider) -> AuthInfo {
+    let mut info = AuthInfo {
+        provider: p.id,
+        name: p.name,
+        kind: "key",
+        ready: false,
+        key_env: "",
+        source: None,
+        signed_in: false,
+    };
+    match p.auth {
+        AuthKind::Key { env } => {
+            info.key_env = env;
+            info.source = s.keys.lock().unwrap().get(p.id).map(|(_, src)| *src);
+            info.ready = info.source.is_some();
+        }
+        AuthKind::Google => {
+            info.kind = "google";
+            info.signed_in = s.google_login.lock().unwrap().is_some();
+            info.ready = info.signed_in && !settings.gcp_project.trim().is_empty();
+        }
+    }
+    info
+}
+
+fn google_login_path(dir: &Path) -> PathBuf {
+    dir.join("google-login.json")
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
 fn key_path(dir: &Path, provider: &str) -> PathBuf {
     dir.join(format!("{provider}-api-key"))
 }
 
 fn env_key(p: &Provider) -> Option<(String, &'static str)> {
-    std::env::var(p.key_env).ok().filter(|k| !k.trim().is_empty()).map(|k| (k, "env"))
+    let AuthKind::Key { env } = p.auth else { return None };
+    std::env::var(env).ok().filter(|k| !k.trim().is_empty()).map(|k| (k, "env"))
+}
+
+fn remove_file(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
 }
 
 fn write_key(path: &std::path::Path, key: &str) -> std::io::Result<()> {
@@ -245,10 +309,23 @@ fn load_key(dir: &Path, p: &Provider) -> Option<(String, &'static str)> {
 }
 
 fn creds(s: &AppState, p: &Provider) -> Result<Creds, String> {
-    let key = s.keys.lock().unwrap().get(p.id).map(|(k, _)| k.clone()).ok_or_else(|| format!("请先填写 {} API key", p.name))?;
-    let proxy = s.settings.lock().unwrap().proxy.clone();
-    let http = HttpKit::new(&proxy).map_err(|e| format!("{e:#}"))?;
-    Ok(Creds { key, http })
+    let settings = s.settings.lock().unwrap().clone();
+    let http = HttpKit::new(&settings.proxy).map_err(|e| format!("{e:#}"))?;
+    let auth = match p.auth {
+        AuthKind::Key { .. } => {
+            let key = s.keys.lock().unwrap().get(p.id).map(|(k, _)| k.clone());
+            Auth::Key(key.ok_or_else(|| format!("请先填写 {} API key", p.name))?)
+        }
+        AuthKind::Google => {
+            let login = s.google_login.lock().unwrap().clone().ok_or_else(|| format!("用 {} 朗读要先登录 Google 账号", p.name))?;
+            if settings.gcp_project.trim().is_empty() {
+                return Err("请先填写 Google Cloud 项目 ID".into());
+            }
+            let tokens = Tokens::new(login, http.http.clone(), s.token_cache.lock().unwrap().clone());
+            Auth::Google { tokens: Arc::new(tokens), project: settings.gcp_project, location: settings.gcp_location }
+        }
+    };
+    Ok(Creds { auth, http })
 }
 
 /// 按当前设置建朗读后端。
@@ -462,6 +539,9 @@ fn provider(id: &str) -> Result<&'static Provider, String> {
 #[tauri::command]
 fn set_api_key(state: State<'_, AppState>, provider: String, key: String) -> Result<(), String> {
     let p = self::provider(&provider)?;
+    if !matches!(p.auth, AuthKind::Key { .. }) {
+        return Err(format!("{} 不用 API key", p.name));
+    }
     let key = key.trim();
     if key.is_empty() {
         return Err("key 为空".into());
@@ -474,17 +554,62 @@ fn set_api_key(state: State<'_, AppState>, provider: String, key: String) -> Res
 #[tauri::command]
 fn clear_api_key(state: State<'_, AppState>, provider: String) -> Result<(), String> {
     let p = self::provider(&provider)?;
-    match std::fs::remove_file(key_path(&state.key_dir, p.id)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("清除 key 失败：{e}")),
-    }
+    remove_file(&key_path(&state.key_dir, p.id)).map_err(|e| format!("清除 key 失败：{e}"))?;
     let mut keys = state.keys.lock().unwrap();
     match env_key(p) {
         Some(k) => keys.insert(p.id, k),
         None => keys.remove(p.id),
     };
     Ok(())
+}
+
+/// 登录状态变了：正在运行的链路要用新的登录重建。
+fn restart_if_running(app: &AppHandle) -> Result<(), String> {
+    let s = app.state::<AppState>();
+    let uses_google = s.settings.lock().unwrap().providers_in_use().iter().any(|p| matches!(p.auth, AuthKind::Google));
+    if uses_google && s.pipeline.lock().unwrap().is_some() {
+        stop_pipeline(&s);
+        start_pipeline(app)?;
+    }
+    Ok(())
+}
+
+/// 存下 Google 登录，换掉缓存的 token。
+fn save_google_login(app: &AppHandle, login: google::Login) -> Result<(), String> {
+    let s = app.state::<AppState>();
+    let json = serde_json::to_string_pretty(&login).map_err(|e| e.to_string())?;
+    write_key(&google_login_path(&s.key_dir), &json).map_err(|e| format!("保存登录失败：{e}"))?;
+    *s.google_login.lock().unwrap() = Some(login);
+    *s.token_cache.lock().unwrap() = Default::default();
+    restart_if_running(app)
+}
+
+/// 借用 gcloud 的登录（gcloud auth application-default login）。没填项目时顺便用 gcloud 记下的配额项目。
+#[tauri::command]
+async fn google_login_gcloud(app: AppHandle) -> Result<Snapshot, String> {
+    let s = app.state::<AppState>();
+    let (login, project) = google::read_gcloud_adc().map_err(|e| format!("{e:#}"))?;
+    let http = HttpKit::new(&s.settings.lock().unwrap().proxy).map_err(|e| format!("{e:#}"))?.http;
+    google::verify(&http, &login).await.map_err(|e| format!("{e:#}"))?;
+    if let Some(p) = project {
+        let mut st = s.settings.lock().unwrap();
+        if st.gcp_project.trim().is_empty() {
+            st.gcp_project = p;
+        }
+    }
+    save_file(&s)?;
+    save_google_login(&app, login)?;
+    Ok(snapshot_of(&s))
+}
+
+/// 退出 Google 登录。不撤销 refresh token：它是从 gcloud 借来的，撤销会让 gcloud 也失效。
+#[tauri::command]
+fn google_logout(app: AppHandle) -> Result<(), String> {
+    let s = app.state::<AppState>();
+    remove_file(&google_login_path(&s.key_dir)).map_err(|e| format!("退出失败：{e}"))?;
+    *s.google_login.lock().unwrap() = None;
+    *s.token_cache.lock().unwrap() = Default::default();
+    restart_if_running(&app)
 }
 
 #[tauri::command]
@@ -595,6 +720,9 @@ fn migrate(mut s: Settings) -> Settings {
     s.tts_provider = s.tts_provider().id.into();
     s.stt_provider = s.stt_provider().id.into();
     s.voices.retain(|id, _| backend::find(id).is_some_and(|p| p.tts.is_some()));
+    if !backend::gemini::LOCATIONS.contains(&s.gcp_location.as_str()) {
+        s.gcp_location = backend::gemini::LOCATIONS[0].into();
+    }
     for (id, v) in s.voices.iter_mut() {
         let p = backend::find(id).expect("上面已过滤");
         if !p.tts.as_ref().is_some_and(|t| t.models.contains(&v.model.as_str())) {
@@ -654,8 +782,12 @@ fn main() {
             let key_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
             let keys = backend::PROVIDERS
                 .iter()
-                .filter_map(|p| Some((p.id, load_key(&key_dir, p)?)))
+                .filter_map(|p| match p.auth {
+                    AuthKind::Key { .. } => Some((p.id, load_key(&key_dir, p)?)),
+                    AuthKind::Google => None,
+                })
                 .collect();
+            let google_login = read_json(&google_login_path(&key_dir));
             app.manage(AppState {
                 path,
                 settings: Mutex::new(settings),
@@ -668,6 +800,8 @@ fn main() {
                 held: Arc::new(AtomicBool::new(false)),
                 key_dir,
                 keys: Mutex::new(keys),
+                google_login: Mutex::new(google_login),
+                token_cache: Default::default(),
                 overlay: Mutex::new(None),
                 overlay_error: Mutex::new(None),
                 hotkey: Mutex::new(None),
@@ -698,6 +832,8 @@ fn main() {
             save_settings,
             set_api_key,
             clear_api_key,
+            google_login_gcloud,
+            google_logout,
             start,
             stop,
             say,

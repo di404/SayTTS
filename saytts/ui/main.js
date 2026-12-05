@@ -85,9 +85,10 @@ function render(s) {
 
   fillProviders("tts", s.providers, st.tts_provider);
   fillProviders("stt", s.providers, st.stt_provider);
-  renderKeys(s.keys);
-  const missing = missingKeys(s);
-  $("setup-text").textContent = `需要 ${missing.map((k) => k.name).join("、")} API key`;
+  renderKeys(s.auth.filter((a) => a.kind === "key"));
+  renderGoogle(s.auth.find((a) => a.kind === "google"), st);
+  const missing = missingAuth(s);
+  $("setup-text").textContent = missing.map(needText).join("，");
   $("setup").hidden = !missing.length;
 
   $("overlay").value = s.overlay_url || "";
@@ -96,9 +97,8 @@ function render(s) {
 
   setRunning(s.running || s.want);
   if (s.want && !s.running) setStatus("等待设备", "wait", s.waiting);
-  const needsKey = missing.length > 0;
-  $("badge").hidden = !(needsKey || s.hotkey_error || s.overlay_error);
-  if (needsKey || s.overlay_error) $("advanced").open = true;
+  $("badge").hidden = !(missing.length || s.hotkey_error || s.overlay_error);
+  if (missing.some((a) => a.kind === "key") || s.overlay_error) $("advanced").open = true;
   // 同一个问题只弹一次，用户点掉后刷新不再弹出来
   const problem = s.hotkey_error || s.overlay_error || (s.want && !s.running && s.waiting) || "";
   if (problem && problem !== lastProblem) showError(problem);
@@ -126,6 +126,8 @@ function collect() {
     vocabulary: $("vocabulary").value.split(/[,，、\n]/).map((w) => w.trim()).filter(Boolean),
     proxy: $("proxy").value.trim(),
     overlay_port: Number($("port").value) || 7788,
+    gcp_project: $("gcp_project").value.trim(),
+    gcp_location: $("gcp_location").value,
   };
 }
 
@@ -139,7 +141,12 @@ async function save() {
   }
 }
 
-const missingKeys = (s) => s.keys.filter((k) => !k.source);
+const missingAuth = (s) => s.auth.filter((a) => !a.ready);
+
+function needText(a) {
+  if (a.kind === "key") return `需要 ${a.name} API key`;
+  return a.signed_in ? "需要填写 Google Cloud 项目 ID" : "需要登录 Google 账号";
+}
 
 /** 只有一个平台能选时不显示选择框 */
 function fillProviders(kind, providers, value) {
@@ -187,6 +194,41 @@ function renderKeys(keys) {
   }
 }
 
+// ---------------------------------------------------------------- Google 登录
+
+function renderGoogle(g, st) {
+  $("google-box").hidden = !g;
+  if (!g) return;
+  const acct = $("g-account");
+  acct.textContent = g.signed_in ? "已用 gcloud 登录" : "未登录";
+  acct.title = acct.textContent;
+  acct.classList.toggle("off", !g.signed_in);
+  // 本机还没有 gcloud 登录时也显示：点了会提示先运行哪条命令
+  $("g-gcloud").hidden = g.signed_in;
+  $("g-logout").hidden = !g.signed_in;
+  setValue($("gcp_project"), st.gcp_project);
+  $("gcp_project").classList.toggle("bad", g.signed_in && !st.gcp_project.trim());
+  $("gcp_location").value = st.gcp_location;
+}
+
+$("g-gcloud").addEventListener("click", async () => {
+  const b = $("g-gcloud");
+  b.disabled = true;
+  try {
+    render(await call("google_login_gcloud"));
+    showError("");
+  } finally {
+    b.disabled = false;
+  }
+});
+$("g-logout").addEventListener("click", async () => {
+  try {
+    await call("google_logout");
+  } finally {
+    refresh();
+  }
+});
+
 async function refresh() {
   render(await call("snapshot"));
 }
@@ -225,7 +267,7 @@ async function loadOwnVoices() {
   if (snap) render(snap);
 }
 
-for (const id of ["input", "output", "monitor", "monitor_volume", "echo_gate", "voice", "model", "gate", "max_s", "vocabulary", "proxy", "port", "tts_provider", "stt_provider"]) {
+for (const id of ["input", "output", "monitor", "monitor_volume", "echo_gate", "voice", "model", "gate", "max_s", "vocabulary", "proxy", "port", "tts_provider", "stt_provider", "gcp_project", "gcp_location"]) {
   $(id).addEventListener("change", save);
 }
 $("voice-quick").addEventListener("change", () => {
@@ -281,10 +323,13 @@ $("copy").addEventListener("click", async () => {
 function openSettings(focusKey) {
   $("home").hidden = true;
   $("settings").hidden = false;
-  if (focusKey) {
+  const need = focusKey && snap && missingAuth(snap)[0];
+  if (need && need.kind === "google") {
+    $("google-box").scrollIntoView({ block: "center" });
+    (need.signed_in ? $("gcp_project") : $("g-gcloud")).focus();
+  } else if (need) {
     $("advanced").open = true;
-    const k = snap && (missingKeys(snap)[0] || snap.keys[0]);
-    if (k) $(`key-${k.provider}`)?.focus();
+    $(`key-${need.provider}`)?.focus();
   } else {
     $("close-settings").focus();
   }
@@ -348,7 +393,7 @@ $("run").addEventListener("click", async () => {
   try {
     if (b.classList.contains("on")) {
       await call("stop");
-    } else if (snap && missingKeys(snap).length) {
+    } else if (snap && missingAuth(snap).length) {
       openSettings(true);
     } else {
       showError("");

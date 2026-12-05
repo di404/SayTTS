@@ -1,11 +1,12 @@
 //! 不开界面、不出声地测试云端链路。key 读平台的环境变量（Fish Audio 是 FISH_API_KEY）；代理默认用系统代理。
+//! Gemini 用 gcloud 的登录（gcloud auth application-default login），项目用 --project 或 GOOGLE_CLOUD_PROJECT。
 //!
 //!   probe tts  [--model M] [--voice V] [--runs N] [--gap 秒] [--text T] [--out DIR]
 //!   probe stt  --wav F [--repeat N] [--gap 秒]
 //!   probe voices
 //!   probe devices [--open 1]
 //!   probe e2e  --wav F [--repeat N] [--gap 秒] [--model M] [--voice V]
-//!   (公共) [--provider fish] [--proxy URL]
+//!   (公共) [--provider fish|gemini] [--proxy URL] [--project P] [--location global|us|eu]
 
 use std::{
     collections::HashMap,
@@ -20,7 +21,8 @@ use saytts_core::{
     audio,
     endpointer::{Endpointer, FRAME, Mode},
     pipeline::{Config, Event, Input, Pipeline, Sink},
-    backend::{self, Creds, Provider},
+    backend::{self, Auth, AuthKind, Creds, Provider},
+    google,
     net::HttpKit,
     queue::VoiceConfig,
     stt::{Gate, STT_RATE, Stt, SttEvent, Transcriber},
@@ -55,12 +57,34 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let id = args.get("provider", backend::PROVIDERS[0].id);
     let p = backend::find(&id).with_context(|| format!("没有平台 {id}"))?;
-    let creds = || -> Result<Creds> {
-        let key = std::env::var(p.key_env).with_context(|| format!("需要环境变量 {}", p.key_env))?;
-        Ok(Creds { key, http: HttpKit::new(&args.get("proxy", ""))? })
+    let http = HttpKit::new(&args.get("proxy", ""))?;
+    let auth = match p.auth {
+        AuthKind::Key { env } => Auth::Key(std::env::var(env).with_context(|| format!("需要环境变量 {env}"))?),
+        AuthKind::Google => {
+            let (login, adc_project) = google::read_gcloud_adc()?;
+            let project = args
+                .opts
+                .get("project")
+                .cloned()
+                .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
+                .or(adc_project)
+                .context("需要 --project")?;
+            let tokens = google::Tokens::new(login, http.http.clone(), Default::default());
+            Auth::Google { tokens: Arc::new(tokens), project, location: args.get("location", "us") }
+        }
     };
+    let creds = || -> Result<Creds> { Ok(Creds { auth: auth.clone(), http: http.clone() }) };
     let tts = || -> Result<Arc<dyn Tts>> { (p.tts.as_ref().context("这个平台不能朗读")?.build)(&creds()?) };
-    let stt = || -> Result<Arc<dyn Stt>> { (p.stt.as_ref().context("这个平台不能转写")?.build)(&creds()?) };
+    // 朗读平台不能转写时（比如 Gemini），转写用第一个能转写的平台，和应用里一样
+    let stt = || -> Result<Arc<dyn Stt>> {
+        if let Some(s) = &p.stt {
+            return (s.build)(&creds()?);
+        }
+        let sp = backend::PROVIDERS.iter().find(|q| q.stt.is_some()).context("没有能转写的平台")?;
+        let AuthKind::Key { env } = sp.auth else { anyhow::bail!("{} 需要登录", sp.name) };
+        let key = std::env::var(env).with_context(|| format!("转写需要环境变量 {env}"))?;
+        (sp.stt.as_ref().unwrap().build)(&Creds { auth: Auth::Key(key), http: http.clone() })
+    };
     match args.cmd.as_str() {
         "tts" => tts_cmd(&tts()?, p, &args).await,
         "stt" => stt_cmd(stt()?.as_ref(), &args).await,

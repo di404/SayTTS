@@ -9,8 +9,8 @@ use serde::Serialize;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 /// 网络偶尔会让一个请求迟迟没有音频。一个请求发出这么久还没有音频，就在新连接上补发一个，
-/// 哪个先出声用哪个，其余的立即取消。
-const HEDGE_AFTER: Duration = Duration::from_secs(2);
+/// 哪个先出声用哪个，其余的立即取消。各平台可以用 `Tts::hedge_after` 换成自己的值。
+pub const HEDGE_AFTER: Duration = Duration::from_secs(2);
 /// 一句最多发这么多个请求（第一个、补发的、失败后重发的）。
 const MAX_ATTEMPTS: usize = 3;
 
@@ -24,6 +24,11 @@ pub trait Tts: Send + Sync {
     /// 发一个合成请求，每收到一块音频调用一次 `on_audio`。只有收到过音频才返回 Ok。
     /// `fresh` 为真时用新连接（补发用：旧连接可能卡住了）。
     fn request(&self, req: TtsRequest, fresh: bool, on_audio: OnAudio) -> BoxFuture<'static, Result<(), SpeechError>>;
+
+    /// 一个请求多久没有音频就补发。要比这个平台正常的首包时间长，否则每句都会多发（多计费）一个请求。
+    fn hedge_after(&self) -> Duration {
+        HEDGE_AFTER
+    }
 
     /// 预热：让连接池里有一条建好的连接。默认什么也不做。
     fn warm(&self) -> BoxFuture<'static, ()> {
@@ -107,7 +112,8 @@ pub async fn synthesize(tts: &Arc<dyn Tts>, req: &TtsRequest, mut on_audio: impl
     // 致命错误：不再发新请求，已经发出的等它们结束
     let mut fatal: Option<anyhow::Error> = None;
     let mut last: Option<anyhow::Error> = None;
-    let hedge = tokio::time::sleep(HEDGE_AFTER);
+    let hedge_after = tts.hedge_after();
+    let hedge = tokio::time::sleep(hedge_after);
     tokio::pin!(hedge);
     loop {
         if let Some(why) = launch.take() {
@@ -118,7 +124,7 @@ pub async fn synthesize(tts: &Arc<dyn Tts>, req: &TtsRequest, mut on_audio: impl
             attempts.0.push(start(i));
             running += 1;
             // 每发一个请求都重新计时：失败后重发的那个也要有人兜底
-            hedge.as_mut().reset(tokio::time::Instant::now() + HEDGE_AFTER);
+            hedge.as_mut().reset(tokio::time::Instant::now() + hedge_after);
         }
         let more = winner.is_none() && fatal.is_none() && attempts.0.len() < MAX_ATTEMPTS;
         tokio::select! {
@@ -157,7 +163,7 @@ pub async fn synthesize(tts: &Arc<dyn Tts>, req: &TtsRequest, mut on_audio: impl
                 }
                 None => bail!("TTS 请求意外结束"),
             },
-            _ = &mut hedge, if more && running == 1 => launch = Some(format!("{} 秒没有音频", HEDGE_AFTER.as_secs())),
+            _ = &mut hedge, if more && running == 1 => launch = Some(format!("{:.1} 秒没有音频", hedge_after.as_secs_f32())),
         }
     }
 }

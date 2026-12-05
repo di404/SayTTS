@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod backend;
 pub mod endpointer;
+pub mod google;
 pub mod net;
 pub mod overlay;
 pub mod pipeline;
