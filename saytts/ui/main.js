@@ -8,6 +8,11 @@ let snap = null;
 /** 账号里自己的声音，启动和保存 key 后读取 */
 let ownVoices = [];
 let mode = "auto";
+let vocab = [];
+let vocabOpen = false;
+const acctOpen = {};
+let previewing = false;
+let toastTimer = 0;
 // 第几次开始。句子编号每次从 1 起；换设置重启时上一次的事件可能晚到，只认这一次的
 let run = 0;
 const rows = new Map();
@@ -68,7 +73,7 @@ function render(s) {
   $("echo_gate").checked = st.echo_gate;
 
   mode = st.mode === "ptt" ? "ptt" : "auto";
-  for (const b of document.querySelectorAll(".seg button")) b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
+  for (const b of document.querySelectorAll("#mode button")) b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
   $("gate-box").hidden = mode !== "auto";
   $("max-box").hidden = mode !== "auto";
   $("ptt-box").hidden = mode !== "ptt";
@@ -88,31 +93,42 @@ function render(s) {
   $("pin").title = st.always_on_top ? "取消置顶" : "窗口置顶";
   $("model").replaceChildren(...s.models.map((m) => new Option(m, m)));
   $("model").value = s.voice.model;
-  setValue($("vocabulary"), st.vocabulary.join("，"));
+  if (!$("chips").contains(document.activeElement)) {
+    vocab = [...st.vocabulary];
+    drawChips();
+  }
   setValue($("proxy"), st.proxy);
 
-  fillProviders("tts", s.providers, st.tts_provider);
-  fillProviders("stt", s.providers, st.stt_provider);
-  renderKeys(s.auth.filter((a) => a.kind === "key"));
-  renderGoogle(s.auth.find((a) => a.kind === "google"), st);
+  renderProvider("stt", s);
+  renderProvider("tts", s);
+  renderAccounts(s);
+  const ta = authView(s, st.tts_provider);
+  $("preview").disabled = previewing || !ta.ready;
+  $("preview").title = ta.ready ? "" : ta.need;
+
   const missing = missingAuth(s);
-  $("setup-text").textContent = missing.map(needText).join("，");
+  $("setup-text").textContent = missing.map((a) => a.used.map((u) => USE[u]).join("和") + a.need).join("，");
   $("setup").hidden = !missing.length;
 
   $("overlay").value = s.overlay_url || "";
   $("overlay").classList.toggle("bad", !!s.overlay_error);
   setValue($("port"), st.overlay_port);
+  $("version").textContent = s.version ? `SayTTS v${s.version}` : "";
 
   setRunning(s.running || s.want);
   $("badge").hidden = !(missing.length || s.hotkey_error || s.overlay_error);
-  if (missing.some((a) => a.kind === "key") || s.overlay_error) $("advanced").open = true;
+  if (s.overlay_error) $("advanced").open = true;
   // 同一个问题只弹一次，用户点掉后刷新不再弹出来
   const problem = s.hotkey_error || s.overlay_error || (s.want && !s.running && s.waiting) || "";
   if (problem && problem !== lastProblem) showError(problem);
   lastProblem = problem;
 }
 
-function collect() {
+function collect(overrides = {}) {
+  const ttsProvider = overrides.tts_provider ?? snap.settings.tts_provider;
+  const sttProvider = overrides.stt_provider ?? snap.settings.stt_provider;
+  const gcpProject = $("gcp_project") ? $("gcp_project").value.trim() : snap.settings.gcp_project;
+  const gcpLocation = $("gcp_location") ? $("gcp_location").value : snap.settings.gcp_location;
   return {
     ...snap.settings,
     input: $("input").value,
@@ -124,23 +140,23 @@ function collect() {
     ptt_key: $("ptt_key").value.trim(),
     gate_ms: Number($("gate").value) || 500,
     max_s: Number($("max_s").value) || 10,
-    tts_provider: $("tts_provider").value || snap.settings.tts_provider,
-    stt_provider: $("stt_provider").value || snap.settings.stt_provider,
+    tts_provider: ttsProvider,
+    stt_provider: sttProvider,
     // 声音只属于当前朗读平台；换了朗读平台时，这次不改声音，用新平台上次的选择
-    voices: $("tts_provider").value && $("tts_provider").value !== snap.settings.tts_provider
+    voices: ttsProvider !== snap.settings.tts_provider
       ? snap.settings.voices
       : { ...snap.settings.voices, [snap.settings.tts_provider]: { model: $("model").value, voice: $("voice").value } },
-    vocabulary: $("vocabulary").value.split(/[,，、\n]/).map((w) => w.trim()).filter(Boolean),
+    vocabulary: [...vocab],
     proxy: $("proxy").value.trim(),
     overlay_port: Number($("port").value) || 7788,
-    gcp_project: $("gcp_project").value.trim(),
-    gcp_location: $("gcp_location").value,
+    gcp_project: gcpProject,
+    gcp_location: gcpLocation,
   };
 }
 
-async function save() {
+async function save(overrides) {
   const was = snap.settings.tts_provider;
-  render(await call("save_settings", { settings: collect() }));
+  render(await call("save_settings", { settings: collect(overrides) }));
   if (snap.settings.tts_provider !== was) {
     ownVoices = []; // 账号里的声音属于原来的平台
     render(snap);
@@ -148,93 +164,365 @@ async function save() {
   }
 }
 
-const missingAuth = (s) => s.auth.filter((a) => !a.ready);
+// ---------------------------------------------------------------- 平台与账号
 
-function needText(a) {
-  if (a.kind === "key") return `需要 ${a.name} API key`;
-  return a.signed_in ? "需要填写 Google Cloud 项目 ID" : "需要登录 Google 账号";
+const USE = { stt: "转写", tts: "朗读" };
+
+function el(tag, props = {}, ...kids) {
+  const { dataset, ...rest } = props;
+  const e = Object.assign(document.createElement(tag), rest);
+  if (dataset) Object.assign(e.dataset, dataset);
+  e.append(...kids.filter((k) => k != null));
+  return e;
+}
+const dot = (cls) => el("span", { className: `dot ${cls}` });
+const field = (...kids) => el("div", { className: "field" }, ...kids);
+
+function toast(msg) {
+  $("toast").textContent = msg;
+  $("toast").classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").classList.remove("show"), 1600);
 }
 
-/** 只有一个平台能选时不显示选择框 */
-function fillProviders(kind, providers, value) {
-  const list = providers.filter((p) => p[kind]);
-  $(`${kind}-provider-box`).hidden = list.length < 2;
-  const sel = $(`${kind}_provider`);
-  if (document.activeElement === sel) return;
-  sel.replaceChildren(...list.map((p) => new Option(p.name, p.id)));
-  sel.value = value;
+function authView(s, id) {
+  const a = s.auth.find((x) => x.provider === id);
+  const used = [];
+  if (s.settings.stt_provider === id) used.push("stt");
+  if (s.settings.tts_provider === id) used.push("tts");
+  if (a.kind === "key") {
+    return { ...a, used, status: a.ready ? ["ok", "已连接"] : ["off", "未连接"], need: `需要 ${a.name} API key`, act: "去填写" };
+  }
+  if (!a.signed_in) return { ...a, used, status: ["off", "未登录"], need: "需要登录 Google 账号", act: "去登录" };
+  if (!a.ready) return { ...a, used, status: ["wait", "缺项目 ID"], need: "需要填写 Google Cloud 项目 ID", act: "去填写" };
+  return { ...a, used, status: ["ok", "已连接"], need: "", act: "" };
 }
 
-/** 每个正在用的平台一行 API key，放在代理那一行前面 */
-function renderKeys(keys) {
-  const old = [...document.querySelectorAll(".key-row")];
-  if (old.some((r) => r.querySelector("input") === document.activeElement)) return; // 用户正在输入
-  old.forEach((r) => r.remove());
-  for (const k of keys) {
-    const row = document.createElement("div");
-    row.className = "field key-row";
-    const id = `key-${k.provider}`;
-    const label = Object.assign(document.createElement("label"), { htmlFor: id, textContent: keys.length > 1 ? k.name : "API key" });
-    const input = Object.assign(document.createElement("input"), { id, type: "password", autocomplete: "off", spellcheck: false });
-    input.placeholder = { saved: "已保存", env: `使用环境变量 ${k.key_env}` }[k.source] || `粘贴 ${k.name} API key`;
-    const saveBtn = Object.assign(document.createElement("button"), { type: "button", textContent: "保存" });
-    const clearBtn = Object.assign(document.createElement("button"), { type: "button", textContent: "清除", hidden: k.source !== "saved" });
-    saveBtn.addEventListener("click", async () => {
+function missingAuth(s) {
+  return s.providers.map((p) => authView(s, p.id)).filter((a) => a.used.length && !a.ready);
+}
+
+/** 转写 / 朗读的平台选择和缺授权提示；只有一个平台能选时显示成文字 */
+function renderProvider(kind, s) {
+  const list = s.providers.filter((p) => p[kind]);
+  const cur = s.settings[`${kind}_provider`];
+  const curAuth = authView(s, cur);
+  const host = $(`${kind}-provider`);
+  if (list.length > 1) {
+    const box = el("div", { className: "seg", role: "group" });
+    for (const p of list) {
+      const a = authView(s, p.id);
+      const b = el("button", { type: "button", onclick: () => { if (p.id !== cur) save({ [`${kind}_provider`]: p.id }); } }, dot(a.status[0]), p.name);
+      b.setAttribute("aria-pressed", String(cur === p.id));
+      box.append(b);
+    }
+    host.replaceChildren(box);
+  } else {
+    host.replaceChildren(el("span", { className: "val" }, dot(curAuth.status[0]), curAuth.name));
+  }
+  const need = $(`${kind}-need`);
+  need.hidden = curAuth.ready;
+  if (!curAuth.ready) {
+    need.querySelector(".need").textContent = curAuth.need;
+    const btn = need.querySelector("button");
+    btn.textContent = curAuth.act;
+    btn.onclick = () => goTo(curAuth.provider);
+  }
+}
+
+// 正在用的平台排前面；没在用的默认收起
+function renderAccounts(s) {
+  if ($("accounts").contains(document.activeElement) && document.activeElement.tagName === "INPUT") {
+    for (const p of s.providers) updateAccountSummary(s, p.id);
+    return;
+  }
+  const list = [...s.providers].sort((a, b) => authView(s, b.id).used.length - authView(s, a.id).used.length);
+  $("accounts").replaceChildren(...list.map((p) => accountCard(s, p.id)));
+}
+
+function accountSummary(s, id) {
+  const a = authView(s, id);
+  return el("summary", {}, a.name,
+    el("span", { className: "st" }, dot(a.status[0]), a.status[1], el("span", { className: "chev", textContent: "›" })));
+}
+
+function updateAccountSummary(s, id) {
+  const d = $(`acct-${id}`);
+  if (d) d.querySelector("summary").replaceWith(accountSummary(s, id));
+}
+
+function accountCard(s, id) {
+  const a = authView(s, id);
+  const d = el("details", { className: "group acct", id: `acct-${id}` });
+  d.open = acctOpen[id] ?? (a.used.length > 0);
+  d.addEventListener("toggle", () => (acctOpen[id] = d.open));
+  d.append(accountSummary(s, id), ...(a.kind === "key" ? keyRows(a) : googleRows(a, s.settings)));
+  return d;
+}
+
+function keyRows(a) {
+  const input = el("input", {
+    id: `key-${a.provider}`,
+    type: "password",
+    autocomplete: "off",
+    spellcheck: false,
+    dataset: { next: "" },
+    placeholder: { saved: "已保存", env: `使用环境变量 ${a.key_env}` }[a.source] || `粘贴 ${a.name} API key`,
+  });
+  if (!a.source) input.classList.add("bad");
+  const saveBtn = el("button", {
+    type: "button",
+    textContent: "保存",
+    className: a.source ? "" : "primary",
+    hidden: a.source === "saved",
+    onclick: async () => {
       const key = input.value.trim();
-      if (!key) return;
-      await call("set_api_key", { provider: k.provider, key });
+      if (!key) return input.focus();
+      await call("set_api_key", { provider: a.provider, key });
       input.value = "";
       showError("");
       input.blur();
       await refresh();
       loadOwnVoices();
-    });
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") saveBtn.click();
-    });
-    clearBtn.addEventListener("click", async () => {
-      await call("clear_api_key", { provider: k.provider });
+      toast(`已保存 ${a.name} API key`);
+    },
+  });
+  input.addEventListener("input", () => {
+    if (a.source === "saved") saveBtn.hidden = !input.value.trim();
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") saveBtn.click();
+  });
+  const clearBtn = a.source === "saved" ? el("button", {
+    type: "button",
+    textContent: "清除",
+    onclick: async () => {
+      await call("clear_api_key", { provider: a.provider });
       refresh();
-    });
-    row.append(label, input, saveBtn, clearBtn);
-    $("proxy-field").before(row);
-  }
+    },
+  }) : null;
+  return [field(el("label", { htmlFor: input.id, textContent: "API key" }), input, saveBtn, clearBtn)];
 }
 
-// ---------------------------------------------------------------- Google 登录
+function googleRows(a, st) {
+  if (!a.signed_in) {
+    // 本机还没有 gcloud 登录时也显示：点了会提示先运行哪条命令
+    const b = el("button", { type: "button", className: "primary", textContent: "用 gcloud 登录", dataset: { next: "" } });
+    b.onclick = async () => {
+      b.disabled = true;
+      b.textContent = "正在读取 gcloud 登录…";
+      try {
+        const next = await call("google_login_gcloud");
+        showError("");
+        render(next);
+        const p = $("gcp_project");
+        if (p && !next.settings.gcp_project.trim()) p.focus();
+      } catch {
+        b.disabled = false;
+        b.textContent = "用 gcloud 登录";
+      }
+    };
+    return [field(el("span", { className: "name", textContent: "账号" }), el("span", { className: "val muted", textContent: "未登录" }), b)];
+  }
+  const logout = el("button", {
+    type: "button",
+    textContent: "退出",
+    onclick: async () => {
+      try {
+        await call("google_logout");
+      } finally {
+        refresh();
+      }
+    },
+  });
+  const proj = el("input", { id: "gcp_project", placeholder: "例：my-project-123", spellcheck: false, value: st.gcp_project });
+  if (!st.gcp_project.trim()) {
+    proj.classList.add("bad");
+    proj.dataset.next = "";
+  }
+  proj.addEventListener("input", () => proj.classList.toggle("bad", !proj.value.trim()));
+  proj.addEventListener("change", () => save());
+  proj.addEventListener("keydown", (e) => { if (e.key === "Enter") proj.blur(); });
 
-function renderGoogle(g, st) {
-  $("google-box").hidden = !g;
-  if (!g) return;
-  const acct = $("g-account");
-  acct.textContent = g.signed_in ? "已用 gcloud 登录" : "未登录";
-  acct.title = acct.textContent;
-  acct.classList.toggle("off", !g.signed_in);
-  // 本机还没有 gcloud 登录时也显示：点了会提示先运行哪条命令
-  $("g-gcloud").hidden = g.signed_in;
-  $("g-logout").hidden = !g.signed_in;
-  setValue($("gcp_project"), st.gcp_project);
-  $("gcp_project").classList.toggle("bad", g.signed_in && !st.gcp_project.trim());
-  $("gcp_location").value = st.gcp_location;
+  const loc = el("select", { id: "gcp_location", onchange: () => save() },
+    ...[["us", "美国"], ["eu", "欧洲"], ["global", "全球"]].map(([v, t]) => new Option(t, v)));
+  loc.value = st.gcp_location;
+  return [
+    field(el("span", { className: "name", textContent: "账号" }), el("span", { className: "val", textContent: "已用 gcloud 登录" }), logout),
+    field(el("label", { htmlFor: "gcp_project", textContent: "项目 ID" }), proj),
+    field(el("label", { htmlFor: "gcp_location", textContent: "区域" }), loc),
+  ];
 }
 
-$("g-gcloud").addEventListener("click", async () => {
-  const b = $("g-gcloud");
-  b.disabled = true;
-  try {
-    render(await call("google_login_gcloud"));
-    showError("");
-  } finally {
-    b.disabled = false;
-  }
+function goTo(id) {
+  const d = $(`acct-${id}`);
+  if (!d) return;
+  d.open = true;
+  acctOpen[id] = true;
+  const sheet = $("sheet");
+  const r = d.getBoundingClientRect();
+  const sr = sheet.getBoundingClientRect();
+  sheet.scrollTo({ top: sheet.scrollTop + r.top - sr.top - (sheet.clientHeight - r.height) / 2, behavior: "smooth" });
+  d.classList.remove("flash");
+  void d.offsetWidth;
+  d.classList.add("flash");
+  setTimeout(() => d.querySelector("[data-next]")?.focus({ preventScroll: true }), 350);
+}
+
+// ---------------------------------------------------------------- 专有名词
+// 一条一个标签。回车、逗号、顿号提交；粘贴一串会按分隔符拆开；点标签可以改；空输入框按退格删最后一个。
+const MAX_TERMS = 100;
+const MAX_CHARS = 32;
+const FOLD_TERMS = 12;
+const VOCAB_SPLIT = /[,，、;；\n\t]+/;
+
+$("chips").addEventListener("click", (e) => {
+  if (e.target.id === "chips") $("term-in")?.focus();
 });
-$("g-logout").addEventListener("click", async () => {
-  try {
-    await call("google_logout");
-  } finally {
-    refresh();
+
+function addTerms(text) {
+  let added = 0;
+  for (let t of text.split(VOCAB_SPLIT)) {
+    t = t.trim().slice(0, MAX_CHARS);
+    if (!t) continue;
+    const i = vocab.findIndex((x) => x.toLowerCase() === t.toLowerCase());
+    if (i >= 0) { flashChip(i); continue; }
+    if (vocab.length >= MAX_TERMS) break;
+    vocab.push(t);
+    added++;
   }
-});
+  return added;
+}
+
+function drawChips(focusInput) {
+  const box = $("chips");
+  const n = vocab.length;
+  const folded = !vocabOpen && n > FOLD_TERMS;
+  const kids = vocab.slice(0, folded ? FOLD_TERMS : n).map((t, i) => vocabChip(t, i));
+  if (folded) {
+    kids.push(el("button", { type: "button", className: "chip more", textContent: `还有 ${n - FOLD_TERMS} 个`, onclick: () => { vocabOpen = true; drawChips(true); } }));
+  }
+  const full = n >= MAX_TERMS;
+  const input = el("input", {
+    id: "term-in",
+    className: "term-in",
+    spellcheck: false,
+    maxLength: MAX_CHARS,
+    disabled: full,
+    placeholder: full ? "已满 100 个" : n ? "添加" : "例：弹幕，舰长",
+  });
+  input.addEventListener("keydown", (e) => {
+    if ((e.key === "Enter" || e.key === "," || e.key === "，" || e.key === "、") && !e.isComposing) {
+      e.preventDefault();
+      const added = addTerms(input.value);
+      if (added || input.value.trim()) {
+        input.value = "";
+        drawChips(true);
+        if (added) save();
+      }
+    } else if (e.key === "Backspace" && !input.value && n) {
+      e.preventDefault();
+      const last = [...box.querySelectorAll(".chip:not(.more)")].pop();
+      if (last?.classList.contains("armed")) {
+        vocab.pop();
+        drawChips(true);
+        save();
+      } else {
+        last?.classList.add("armed");
+      }
+    }
+  });
+  input.addEventListener("input", () => box.querySelector(".armed")?.classList.remove("armed"));
+  input.addEventListener("paste", (e) => {
+    const text = e.clipboardData.getData("text");
+    if (!VOCAB_SPLIT.test(text)) return;
+    e.preventDefault();
+    const k = addTerms(text);
+    drawChips(true);
+    if (k) {
+      save();
+      toast(`添加了 ${k} 个专有名词`);
+    }
+  });
+  input.addEventListener("blur", () => {
+    if (input.value.trim()) {
+      const added = addTerms(input.value);
+      drawChips();
+      if (added) save();
+    }
+  });
+  kids.push(input);
+  if (n >= 80) kids.push(el("span", { className: "count", textContent: `${n} / ${MAX_TERMS}` }));
+  box.replaceChildren(...kids);
+  if (focusInput) input.focus();
+}
+
+function vocabChip(t, i) {
+  const c = el("span", { className: "chip", title: "点击修改" },
+    el("span", { className: "t", textContent: t }),
+    el("button", {
+      type: "button",
+      className: "x",
+      ariaLabel: `删除 ${t}`,
+      textContent: "×",
+      onclick: (e) => {
+        e.stopPropagation();
+        vocab.splice(i, 1);
+        drawChips();
+        save();
+      },
+    }));
+  c.addEventListener("click", () => editChip(c, i));
+  return c;
+}
+
+// 点标签原地改；改空等于删除
+function editChip(c, i) {
+  const input = el("input", { className: "chip-edit", value: vocab[i], maxLength: MAX_CHARS, spellcheck: false });
+  input.style.width = `${Math.max(2, vocab[i].length) + 2}em`;
+  const done = (keep) => {
+    if (input.dataset.done) return;
+    input.dataset.done = "1";
+    let changed = false;
+    if (keep) {
+      const v = input.value.trim();
+      if (!v) {
+        vocab.splice(i, 1);
+        changed = true;
+      } else if (v !== vocab[i]) {
+        const dup = vocab.findIndex((x, idx) => idx !== i && x.toLowerCase() === v.toLowerCase());
+        if (dup >= 0) {
+          vocab.splice(i, 1);
+          flashChip(dup > i ? dup - 1 : dup);
+          changed = true;
+        } else {
+          vocab[i] = v;
+          changed = true;
+        }
+      }
+    }
+    drawChips();
+    if (changed) save();
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); done(true); }
+    if (e.key === "Escape") { e.stopPropagation(); done(false); }
+  });
+  input.addEventListener("input", () => (input.style.width = `${Math.max(2, input.value.length) + 2}em`));
+  input.addEventListener("blur", () => done(true));
+  c.replaceWith(input);
+  input.select();
+}
+
+function flashChip(i) {
+  requestAnimationFrame(() => {
+    const c = $("chips").querySelectorAll(".chip:not(.more)")[i];
+    if (!c) return;
+    c.classList.remove("dup");
+    void c.offsetWidth;
+    c.classList.add("dup");
+  });
+}
 
 async function refresh() {
   render(await call("snapshot"));
@@ -274,8 +562,8 @@ async function loadOwnVoices() {
   if (snap) render(snap);
 }
 
-for (const id of ["input", "output", "monitor", "monitor_volume", "echo_gate", "voice", "model", "gate", "max_s", "vocabulary", "proxy", "port", "tts_provider", "stt_provider", "gcp_project", "gcp_location"]) {
-  $(id).addEventListener("change", save);
+for (const id of ["input", "output", "monitor", "monitor_volume", "echo_gate", "voice", "model", "gate", "max_s", "proxy", "port"]) {
+  $(id).addEventListener("change", () => save());
 }
 $("voice-quick").addEventListener("change", () => {
   fitSelect($("voice-quick"));
@@ -293,7 +581,7 @@ $("pin").addEventListener("click", () => {
   save();
 });
 
-for (const b of document.querySelectorAll(".seg button")) {
+for (const b of document.querySelectorAll("#mode button")) {
   b.addEventListener("click", () => {
     mode = b.dataset.mode;
     save();
@@ -335,13 +623,10 @@ $("copy").addEventListener("click", async () => {
 function openSettings(focusKey) {
   $("home").hidden = true;
   $("settings").hidden = false;
+  $("sheet").scrollTop = 0;
   const need = focusKey && snap && missingAuth(snap)[0];
-  if (need && need.kind === "google") {
-    $("google-box").scrollIntoView({ block: "center" });
-    (need.signed_in ? $("gcp_project") : $("g-gcloud")).focus();
-  } else if (need) {
-    $("advanced").open = true;
-    $(`key-${need.provider}`)?.focus();
+  if (need) {
+    requestAnimationFrame(() => goTo(need.provider));
   } else {
     $("close-settings").focus();
   }
@@ -357,18 +642,20 @@ $("open-settings").addEventListener("click", () => openSettings(false));
 $("setup-go").addEventListener("click", () => openSettings(true));
 $("close-settings").addEventListener("click", closeSettings);
 document.addEventListener("keydown", (e) => {
-  // 按键框在录键时 Esc 也是可录的键
-  if (e.key !== "Escape" || $("settings").hidden || document.activeElement === $("ptt_key")) return;
+  // 按键框在录键、或标签在原地修改时 Esc 不关闭设置页
+  if (e.key !== "Escape" || $("settings").hidden || document.activeElement === $("ptt_key") || document.activeElement?.classList.contains("chip-edit")) return;
   closeSettings();
 });
 
 $("preview").addEventListener("click", async () => {
   const b = $("preview");
+  previewing = true;
   b.disabled = true;
   try {
     await call("preview", { voice: { model: $("model").value, voice: $("voice").value } });
   } finally {
-    b.disabled = false;
+    previewing = false;
+    b.disabled = !snap || !authView(snap, snap.settings.tts_provider).ready;
   }
 });
 

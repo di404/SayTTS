@@ -138,11 +138,6 @@ impl Settings {
             gcp: matches!(p.auth, AuthKind::Google).then_some((&self.gcp_project, &self.gcp_location)),
         }
     }
-    /// 正在用的平台，去重。
-    fn providers_in_use(&self) -> Vec<&'static Provider> {
-        let (t, s) = (self.tts_provider(), self.stt_provider());
-        if t.id == s.id { vec![t] } else { vec![t, s] }
-    }
 }
 
 #[derive(PartialEq)]
@@ -167,6 +162,7 @@ struct ListenPart<'a> {
 }
 
 struct AppState {
+    version: String,
     path: PathBuf,
     settings: Mutex<Settings>,
     /// 朗读部分第一次朗读时打开，之后一直开着；麦克风在它上面单独开关。
@@ -200,11 +196,12 @@ struct AppState {
 
 #[derive(Serialize)]
 struct Snapshot {
+    version: String,
     settings: Settings,
     /// 当前朗读平台上选的模型和声音
     voice: VoiceConfig,
     providers: Vec<ProviderInfo>,
-    /// 正在用的平台的认证状态
+    /// 所有平台的认证状态
     auth: Vec<AuthInfo>,
     /// 麦克风开着
     running: bool,
@@ -239,8 +236,9 @@ struct AuthInfo {
 fn snapshot_of(s: &AppState) -> Snapshot {
     let settings = s.settings.lock().unwrap().clone();
     let tts = settings.tts_provider().tts.as_ref().expect("朗读平台");
-    let auth = settings.providers_in_use().into_iter().map(|p| auth_info(s, &settings, p)).collect();
+    let auth = backend::PROVIDERS.iter().map(|p| auth_info(s, &settings, p)).collect();
     Snapshot {
+        version: s.version.clone(),
         voice: settings.voice_config(),
         providers: backend::PROVIDERS.iter().map(Provider::info).collect(),
         auth,
@@ -890,6 +888,7 @@ fn main() {
                 .collect();
             let google_login = read_json(&google_login_path(&key_dir));
             app.manage(AppState {
+                version: app.package_info().version.to_string(),
                 path,
                 settings: Mutex::new(settings),
                 pipeline: Mutex::new(None),
