@@ -377,6 +377,7 @@ h2 { margin: 16px 4px 6px; font-size: 12px; font-weight: 600; color: var(--muted
 .field > label.wide { flex: 1; width: auto; }
 .field > input[type="checkbox"] { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 .field > input.key { text-align: center; cursor: pointer; }
+.field > input.key::placeholder { color: var(--faint); }
 .field > #overlay { color: var(--muted); }
 .field .val { flex: 1; display: flex; align-items: center; gap: 7px; min-width: 0; }
 .field .val.muted { color: var(--muted); }

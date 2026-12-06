@@ -81,6 +81,9 @@ function render(s) {
   setValue($("max_s"), st.max_s);
   setValue($("ptt_key"), st.ptt_key);
   $("ptt_key").classList.toggle("bad", !!s.hotkey_error);
+  setValue($("say_key"), st.say_key);
+  $("say_key").classList.toggle("bad", !!s.say_hotkey_error);
+  $("say_key_clear").hidden = !st.say_key;
 
   fillVoices($("voice"), s.voices, (v) => `${v.name} · ${v.desc}`, s.voice.voice);
   fillVoices($("voice-quick"), s.voices, (v) => v.name, s.voice.voice);
@@ -116,10 +119,10 @@ function render(s) {
   $("version").textContent = s.version ? `SayTTS v${s.version}` : "";
 
   setRunning(s.running || s.want);
-  $("badge").hidden = !(missing.length || s.hotkey_error || s.overlay_error);
+  $("badge").hidden = !(missing.length || s.hotkey_error || s.say_hotkey_error || s.overlay_error);
   if (s.overlay_error) $("advanced").open = true;
   // 同一个问题只弹一次，用户点掉后刷新不再弹出来
-  const problem = s.hotkey_error || s.overlay_error || (s.want && !s.running && s.waiting) || "";
+  const problem = s.hotkey_error || s.say_hotkey_error || s.overlay_error || (s.want && !s.running && s.waiting) || "";
   if (problem && problem !== lastProblem) showError(problem);
   lastProblem = problem;
 }
@@ -138,6 +141,7 @@ function collect(overrides = {}) {
     echo_gate: $("echo_gate").checked,
     mode,
     ptt_key: $("ptt_key").value.trim(),
+    say_key: $("say_key").value.trim(),
     gate_ms: Number($("gate").value) || 500,
     max_s: Number($("max_s").value) || 10,
     tts_provider: ttsProvider,
@@ -588,19 +592,48 @@ for (const b of document.querySelectorAll("#mode button")) {
   });
 }
 
-// 点一下按键框，再按想用的键（可以带修饰键）
-$("ptt_key").addEventListener("keydown", (e) => {
-  if (e.key === "Tab") return;
-  e.preventDefault();
-  if (["Shift", "Control", "Alt", "Meta"].includes(e.key)) return;
-  const parts = [];
-  if (e.metaKey) parts.push("Cmd");
-  if (e.ctrlKey) parts.push("Ctrl");
-  if (e.altKey) parts.push("Alt");
-  if (e.shiftKey) parts.push("Shift");
-  parts.push(e.code);
-  $("ptt_key").value = parts.join("+");
-  $("ptt_key").blur();
+// 点一下按键框，再按想用的键（可以带修饰键）；录键期间暂停全局拦截
+function bindKeyInput(el, { clearable = false } = {}) {
+  const hint = el.placeholder;
+  el.addEventListener("focus", () => {
+    el.placeholder = "请按键…";
+    invoke("set_hotkeys_paused", { paused: true }).catch(() => {});
+  });
+  el.addEventListener("blur", () => {
+    el.placeholder = hint;
+    invoke("set_hotkeys_paused", { paused: false }).catch(() => {});
+  });
+  el.addEventListener("keydown", (e) => {
+    if (e.key === "Tab") return;
+    e.preventDefault();
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      el.blur();
+      return;
+    }
+    if (clearable && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "Backspace" || e.key === "Delete")) {
+      el.value = "";
+      el.blur();
+      save();
+      return;
+    }
+    if (["Shift", "Control", "Alt", "Meta"].includes(e.key)) return;
+    const parts = [];
+    if (e.metaKey) parts.push("Cmd");
+    if (e.ctrlKey) parts.push("Ctrl");
+    if (e.altKey) parts.push("Alt");
+    if (e.shiftKey) parts.push("Shift");
+    parts.push(e.code);
+    el.value = parts.join("+");
+    el.blur();
+    save();
+  });
+}
+
+bindKeyInput($("ptt_key"));
+bindKeyInput($("say_key"), { clearable: true });
+$("say_key_clear").addEventListener("click", () => {
+  $("say_key").value = "";
   save();
 });
 
@@ -643,7 +676,7 @@ $("setup-go").addEventListener("click", () => openSettings(true));
 $("close-settings").addEventListener("click", closeSettings);
 document.addEventListener("keydown", (e) => {
   // 按键框在录键、或标签在原地修改时 Esc 不关闭设置页
-  if (e.key !== "Escape" || $("settings").hidden || document.activeElement === $("ptt_key") || document.activeElement?.classList.contains("chip-edit")) return;
+  if (e.key !== "Escape" || $("settings").hidden || document.activeElement?.classList.contains("key") || document.activeElement?.classList.contains("chip-edit")) return;
   closeSettings();
 });
 
@@ -695,12 +728,23 @@ $("run").addEventListener("click", async () => {
   }
 });
 
-$("say-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
+let saying = false;
+async function submitSay() {
+  if (saying) return;
   const text = $("say").value.trim();
   if (!text) return;
-  await call("say", { text });
-  $("say").value = "";
+  saying = true;
+  try {
+    await call("say", { text });
+    if ($("say").value.trim() === text) $("say").value = "";
+  } finally {
+    saying = false;
+  }
+}
+
+$("say-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  submitSay();
 });
 
 // ---------------------------------------------------------------- 事件
@@ -984,6 +1028,8 @@ function onEvent(ev) {
 }
 
 listen("pipeline", (e) => onEvent(e.payload));
+// 全局快捷发送：窗口不在焦点也能把输入框里的文字发出去朗读
+listen("say-shortcut", () => submitSay());
 // 设备断开后后台自动重开，状态变了就刷新
 listen("state", refresh);
 

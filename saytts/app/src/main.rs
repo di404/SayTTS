@@ -51,6 +51,8 @@ struct Settings {
     /// "auto" 或 "ptt"
     mode: String,
     ptt_key: String,
+    /// 全局发送输入框文本的快捷键，空字符串表示不启用
+    say_key: String,
     gate_ms: u32,
     /// 自动断句时一句最长多少秒，超过就在下一个短停顿处切开
     max_s: u32,
@@ -83,6 +85,7 @@ impl Default for Settings {
             echo_gate: false,
             mode: "auto".into(),
             ptt_key: "F8".into(),
+            say_key: String::new(),
             gate_ms: 500,
             max_s: 10,
             tts_provider: backend::default_tts().id.into(),
@@ -161,6 +164,12 @@ struct ListenPart<'a> {
     gcp: Option<(&'a str, &'a str)>,
 }
 
+#[derive(Default)]
+struct Hotkeys {
+    ptt: Option<Shortcut>,
+    say: Option<Shortcut>,
+}
+
 struct AppState {
     version: String,
     path: PathBuf,
@@ -190,8 +199,9 @@ struct AppState {
     /// 正在等浏览器登录的任务。再点一次登录时取消它
     overlay: Mutex<Option<Overlay>>,
     overlay_error: Mutex<Option<String>>,
-    hotkey: Mutex<Option<Shortcut>>,
+    hotkeys: Mutex<Hotkeys>,
     hotkey_error: Mutex<Option<String>>,
+    say_hotkey_error: Mutex<Option<String>>,
 }
 
 #[derive(Serialize)]
@@ -210,6 +220,7 @@ struct Snapshot {
     overlay_url: Option<String>,
     overlay_error: Option<String>,
     hotkey_error: Option<String>,
+    say_hotkey_error: Option<String>,
     inputs: Vec<DeviceInfo>,
     outputs: Vec<DeviceInfo>,
     /// 当前朗读平台的预置声音和模型
@@ -251,6 +262,7 @@ fn snapshot_of(s: &AppState) -> Snapshot {
         overlay_url: s.overlay.lock().unwrap().as_ref().map(Overlay::url),
         overlay_error: s.overlay_error.lock().unwrap().clone(),
         hotkey_error: s.hotkey_error.lock().unwrap().clone(),
+        say_hotkey_error: s.say_hotkey_error.lock().unwrap().clone(),
         inputs: audio::inputs().unwrap_or_default(),
         outputs: audio::outputs().unwrap_or_default(),
     }
@@ -371,16 +383,32 @@ fn save_file(s: &AppState) -> Result<(), String> {
     std::fs::write(&s.path, json).map_err(|e| format!("保存设置失败：{e}"))
 }
 
-/// 按设置注册（或取消）按键说话的全局快捷键。
-fn register_hotkey(app: &AppHandle) {
-    let s = app.state::<AppState>();
+fn unregister_locked(app: &AppHandle, hotkeys: &mut Hotkeys) {
     let gs = app.global_shortcut();
-    if let Some(old) = s.hotkey.lock().unwrap().take() {
+    if let Some(old) = hotkeys.ptt.take() {
         let _ = gs.unregister(old);
     }
-    s.held.store(false, Ordering::Release);
+    if let Some(old) = hotkeys.say.take() {
+        let _ = gs.unregister(old);
+    }
+    app.state::<AppState>().held.store(false, Ordering::Release);
+}
+
+fn unregister_hotkeys(app: &AppHandle) {
+    let s = app.state::<AppState>();
+    let mut hotkeys = s.hotkeys.lock().unwrap();
+    unregister_locked(app, &mut hotkeys);
+}
+
+/// 按设置注册（或取消）全局快捷键：按键说话、快捷发送。
+fn register_hotkeys(app: &AppHandle) {
+    let s = app.state::<AppState>();
+    let mut hotkeys = s.hotkeys.lock().unwrap();
+    unregister_locked(app, &mut hotkeys);
+    let gs = app.global_shortcut();
     let settings = s.settings.lock().unwrap().clone();
-    let result = if settings.mode != "ptt" {
+
+    let ptt_result = if settings.mode != "ptt" {
         Ok(None)
     } else {
         settings
@@ -399,12 +427,55 @@ fn register_hotkey(app: &AppHandle) {
                 .map_err(|e| format!("快捷键注册失败：{e}"))
             })
     };
-    match result {
+    let ptt_sc = match ptt_result {
         Ok(sc) => {
-            *s.hotkey.lock().unwrap() = sc;
+            hotkeys.ptt = sc;
             *s.hotkey_error.lock().unwrap() = None;
+            sc
         }
-        Err(e) => *s.hotkey_error.lock().unwrap() = Some(e),
+        Err(e) => {
+            *s.hotkey_error.lock().unwrap() = Some(e);
+            None
+        }
+    };
+
+    let say_key = settings.say_key.trim();
+    let say_result = if say_key.is_empty() {
+        Ok(None)
+    } else {
+        say_key
+            .parse::<Shortcut>()
+            .map_err(|e| format!("快捷发送按键无效：{e}"))
+            .and_then(|sc| {
+                if ptt_sc.is_some_and(|p| p == sc) {
+                    return Err("快捷发送按键与按键说话冲突".into());
+                }
+                let handle = app.clone();
+                gs.on_shortcut(sc, move |_, _, ev| {
+                    if ev.state == ShortcutState::Pressed {
+                        let _ = handle.emit("say-shortcut", ());
+                    }
+                })
+                .map(|_| Some(sc))
+                .map_err(|e| format!("快捷发送按键注册失败：{e}"))
+            })
+    };
+    match say_result {
+        Ok(sc) => {
+            hotkeys.say = sc;
+            *s.say_hotkey_error.lock().unwrap() = None;
+        }
+        Err(e) => *s.say_hotkey_error.lock().unwrap() = Some(e),
+    }
+}
+
+/// 录制快捷键时暂停全局拦截，避免按下已绑定的按键被自己截获。
+#[tauri::command]
+fn set_hotkeys_paused(app: AppHandle, paused: bool) {
+    if paused {
+        unregister_hotkeys(&app);
+    } else {
+        register_hotkeys(&app);
     }
 }
 
@@ -595,8 +666,8 @@ async fn save_settings(app: AppHandle, settings: Settings) -> Result<Snapshot, S
     let old = s.settings.lock().unwrap().clone();
     *s.settings.lock().unwrap() = settings.clone();
     save_file(&s)?;
-    if old.mode != settings.mode || old.ptt_key != settings.ptt_key {
-        register_hotkey(&app);
+    if old.mode != settings.mode || old.ptt_key != settings.ptt_key || old.say_key != settings.say_key {
+        register_hotkeys(&app);
     }
     if old.overlay_port != settings.overlay_port {
         start_overlay(&app).await;
@@ -904,10 +975,11 @@ fn main() {
                 token_cache: Default::default(),
                 overlay: Mutex::new(None),
                 overlay_error: Mutex::new(None),
-                hotkey: Mutex::new(None),
+                hotkeys: Mutex::new(Hotkeys::default()),
                 hotkey_error: Mutex::new(None),
+                say_hotkey_error: Mutex::new(None),
             });
-            register_hotkey(app.handle());
+            register_hotkeys(app.handle());
             let handle = app.handle().clone();
             tauri::async_runtime::block_on(start_overlay(&handle));
             let h = handle.clone();
@@ -933,6 +1005,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             snapshot,
             save_settings,
+            set_hotkeys_paused,
             set_api_key,
             clear_api_key,
             google_login_gcloud,
@@ -980,6 +1053,7 @@ mod tests {
     #[test]
     fn new_settings_round_trip() {
         let mut s = Settings::default();
+        s.say_key = "Cmd+Shift+Enter".into();
         s.voices.insert("fish".into(), VoiceConfig { model: "drama-3".into(), voice: "x".repeat(32) });
         let s2 = load(serde_json::to_value(&s).unwrap());
         assert_eq!(s2, s);
