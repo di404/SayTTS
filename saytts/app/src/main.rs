@@ -23,7 +23,7 @@ use saytts_core::{
     google::{self, TokenCache, Tokens},
     net::HttpKit,
     overlay::Overlay,
-    pipeline::{Config, Event, Input, Pipeline, Sink},
+    pipeline::{Event, Input, ListenConfig, Pipeline, Sink, SpeakConfig},
     queue::{self, VoiceConfig},
     stt::Stt,
     tts::{Tts, Voice},
@@ -68,6 +68,8 @@ struct Settings {
     gcp_project: String,
     /// Gemini 调用的区域：us / eu / global
     gcp_location: String,
+    /// 窗口置顶，并在所有桌面空间里显示
+    always_on_top: bool,
 }
 
 impl Default for Settings {
@@ -91,6 +93,7 @@ impl Default for Settings {
             overlay_port: 7788,
             gcp_project: String::new(),
             gcp_location: backend::gemini::LOCATIONS[0].into(),
+            always_on_top: false,
         }
     }
 }
@@ -111,18 +114,28 @@ impl Settings {
     fn monitor_gain(&self) -> f32 {
         if self.monitor_muted { 0.0 } else { self.monitor_volume }
     }
-    /// 改了这些要重启链路；只改声音或监听音量不用。
-    fn restart_part(&self) -> RestartPart<'_> {
-        let gemini = self.providers_in_use().iter().any(|p| matches!(p.auth, AuthKind::Google));
-        RestartPart {
-            devices: (&self.input, &self.output, &self.monitor),
+    /// 改了这些要重新打开朗读部分；只改声音或监听音量不用。
+    fn speak_part(&self) -> SpeakPart<'_> {
+        let p = self.tts_provider();
+        SpeakPart {
+            devices: (&self.output, &self.monitor),
+            provider: p.id,
+            proxy: &self.proxy,
+            gcp: matches!(p.auth, AuthKind::Google).then_some((&self.gcp_project, &self.gcp_location)),
+        }
+    }
+    /// 改了这些要重新打开麦克风和转写。
+    fn listen_part(&self) -> ListenPart<'_> {
+        let p = self.stt_provider();
+        ListenPart {
+            input: &self.input,
             echo_gate: self.echo_gate,
             mode: &self.mode,
             timing: (self.gate_ms, self.max_s),
             vocabulary: &self.vocabulary,
+            provider: p.id,
             proxy: &self.proxy,
-            providers: (self.tts_provider().id, self.stt_provider().id),
-            gcp: gemini.then_some((&self.gcp_project, &self.gcp_location)),
+            gcp: matches!(p.auth, AuthKind::Google).then_some((&self.gcp_project, &self.gcp_location)),
         }
     }
     /// 正在用的平台，去重。
@@ -133,31 +146,40 @@ impl Settings {
 }
 
 #[derive(PartialEq)]
-struct RestartPart<'a> {
-    devices: (&'a str, &'a str, &'a str),
+struct SpeakPart<'a> {
+    devices: (&'a str, &'a str),
+    provider: &'a str,
+    proxy: &'a str,
+    /// 用 Gemini 朗读时的项目和区域；不用时它们变了不用重开
+    gcp: Option<(&'a str, &'a str)>,
+}
+
+#[derive(PartialEq)]
+struct ListenPart<'a> {
+    input: &'a str,
     echo_gate: bool,
     mode: &'a str,
     timing: (u32, u32),
     vocabulary: &'a [String],
+    provider: &'a str,
     proxy: &'a str,
-    providers: (&'a str, &'a str),
-    /// 用 Gemini 时的项目和区域；不用时它们变了不用重启
     gcp: Option<(&'a str, &'a str)>,
 }
 
 struct AppState {
     path: PathBuf,
     settings: Mutex<Settings>,
+    /// 朗读部分第一次朗读时打开，之后一直开着；麦克风在它上面单独开关。
     pipeline: Mutex<Option<Pipeline>>,
-    /// 用户点了开始、还没点停止。设备断开导致链路停了也保持为真，设备回来后自动重开。
+    /// 用户点了开始、还没点停止。设备断开导致收音停了也保持为真，设备回来后自动重开。
     want: AtomicBool,
-    /// 当前这次运行的麦克风或输出设备报告断开。
+    /// 麦克风或输出设备报告断开。下次用到时整条链路重新打开。
     device_lost: AtomicBool,
-    /// 这次运行开始时的系统默认（麦克风, 输出）。
-    defaults: Mutex<(String, String)>,
+    /// 这次开麦克风时的系统默认麦克风。
+    default_input: Mutex<String>,
     /// 想运行但打不开设备时的原因。
     waiting: Mutex<Option<String>>,
-    /// 每次开始加一。换设置重启时，上一次的事件可能晚到，界面和字幕页只认当前这次。
+    /// 每次打开朗读部分加一。换设置重开时，上一次的事件可能晚到，界面和字幕页只认当前这次。
     run: AtomicU64,
     held: Arc<AtomicBool>,
     /// key 和 settings.json 放在同一个目录，但每个平台单独一个文件：快照会把设置发给界面，key 不能跟着发过去。
@@ -184,6 +206,7 @@ struct Snapshot {
     providers: Vec<ProviderInfo>,
     /// 正在用的平台的认证状态
     auth: Vec<AuthInfo>,
+    /// 麦克风开着
     running: bool,
     want: bool,
     waiting: Option<String>,
@@ -224,7 +247,7 @@ fn snapshot_of(s: &AppState) -> Snapshot {
         voices: tts.voices.to_vec(),
         models: tts.models.to_vec(),
         settings,
-        running: s.pipeline.lock().unwrap().is_some(),
+        running: s.pipeline.lock().unwrap().as_ref().is_some_and(Pipeline::listening),
         want: s.want.load(Ordering::Acquire),
         waiting: s.waiting.lock().unwrap().clone(),
         overlay_url: s.overlay.lock().unwrap().as_ref().map(Overlay::url),
@@ -387,41 +410,29 @@ fn register_hotkey(app: &AppHandle) {
     }
 }
 
-fn start_pipeline(app: &AppHandle) -> Result<(), String> {
+/// 打开朗读部分（输出设备和朗读队列）。原来的要先关掉。
+fn open_speaker(app: &AppHandle) -> Result<(), String> {
     let s = app.state::<AppState>();
-    let (tts, stt) = (build_tts(&s)?, build_stt(&s)?);
+    let tts = build_tts(&s)?;
     let cfg = {
         let st = s.settings.lock().unwrap();
-        Config {
-            // 开发测试用（只在调试版里有）：按实时节奏读这个 WAV 当麦克风，不打开真的麦克风
-            input: match std::env::var_os("SAYTTS_TEST_WAV").filter(|_| cfg!(debug_assertions)) {
-                Some(path) => Input::Wav(path.into()),
-                None => Input::Mic(st.input.clone()),
-            },
+        SpeakConfig {
             output: Sink::Device(st.output.clone()),
             monitor: (!st.monitor.is_empty()).then(|| Sink::Device(st.monitor.clone())),
-            mode: if st.mode == "ptt" { Mode::PushToTalk } else { Mode::Auto },
-            gate_ms: st.gate_ms.clamp(200, 2000),
-            max_ms: st.max_s.clamp(3, 60) * 1000,
             voice: st.voice_config(),
-            vocabulary: st.vocabulary.clone(),
             monitor_volume: st.monitor_gain(),
-            echo_gate: st.echo_gate,
         }
     };
-    let defaults = (audio::default_id(true), audio::default_id(false));
     let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
-    let pipeline = Pipeline::start(tts, stt, cfg, s.held.clone(), tx).map_err(|e| format!("{e:#}"))?;
+    let pipeline = Pipeline::start(tts, cfg, tx).map_err(|e| format!("{e:#}"))?;
     let run = s.run.fetch_add(1, Ordering::AcqRel) + 1;
     s.device_lost.store(false, Ordering::Release);
-    *s.defaults.lock().unwrap() = defaults;
-    *s.waiting.lock().unwrap() = None;
     *s.pipeline.lock().unwrap() = Some(pipeline);
 
     // 事件：字幕页跟着播放进度显示、隐藏；全部带上 run 转发给界面
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        // 句子编号每次开始都从 1 起；字幕页用的编号加上 run，前后两次不会撞
+        // 句子编号每次打开都从 1 起；字幕页用的编号加上 run，前后两次不会撞
         let key = |id: u64| run << 32 | id;
         while let Some(ev) = rx.recv().await {
             let st = handle.state::<AppState>();
@@ -455,36 +466,93 @@ fn start_pipeline(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 朗读部分没开、或设备断开过：重新打开。
+fn ensure_speaker(app: &AppHandle) -> Result<(), String> {
+    let s = app.state::<AppState>();
+    if s.pipeline.lock().unwrap().is_some() && !s.device_lost.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    stop_pipeline(&s);
+    open_speaker(app)
+}
+
+/// 打开麦克风和转写；已经开着就按当前设置重开。
+fn start_listening(app: &AppHandle) -> Result<(), String> {
+    ensure_speaker(app)?;
+    let s = app.state::<AppState>();
+    let stt = build_stt(&s)?;
+    let cfg = {
+        let st = s.settings.lock().unwrap();
+        ListenConfig {
+            // 开发测试用（只在调试版里有）：按实时节奏读这个 WAV 当麦克风，不打开真的麦克风
+            input: match std::env::var_os("SAYTTS_TEST_WAV").filter(|_| cfg!(debug_assertions)) {
+                Some(path) => Input::Wav(path.into()),
+                None => Input::Mic(st.input.clone()),
+            },
+            mode: if st.mode == "ptt" { Mode::PushToTalk } else { Mode::Auto },
+            gate_ms: st.gate_ms.clamp(200, 2000),
+            max_ms: st.max_s.clamp(3, 60) * 1000,
+            vocabulary: st.vocabulary.clone(),
+            echo_gate: st.echo_gate,
+        }
+    };
+    let default_input = audio::default_id(true);
+    let mut guard = s.pipeline.lock().unwrap();
+    let p = guard.as_mut().ok_or("朗读部分没有打开")?;
+    p.listen(stt, cfg, s.held.clone()).map_err(|e| format!("{e:#}"))?;
+    *s.default_input.lock().unwrap() = default_input;
+    *s.waiting.lock().unwrap() = None;
+    Ok(())
+}
+
+fn stop_listening(s: &AppState) {
+    if let Some(p) = s.pipeline.lock().unwrap().as_mut() {
+        p.unlisten(); // 停采集、关转写连接；排队的句子照常读完
+    }
+}
+
+fn listening(s: &AppState) -> bool {
+    s.pipeline.lock().unwrap().as_ref().is_some_and(Pipeline::listening)
+}
+
+/// 关掉整条链路，正在读的句子也停掉。
 fn stop_pipeline(s: &AppState) {
     let p = s.pipeline.lock().unwrap().take();
-    drop(p); // 停采集、关转写连接、停播放
+    drop(p);
     if let Some(o) = s.overlay.lock().unwrap().as_ref() {
         o.clear();
     }
 }
 
-/// 设备断开、或麦克风用“系统默认”时默认麦克风换了：重新打开链路。打不开就记下原因，下次检查再试。
+/// 朗读部分的设置变了：重新打开，原来开着麦克风就接着开。
+fn reopen(app: &AppHandle) -> Result<(), String> {
+    let s = app.state::<AppState>();
+    let was_listening = listening(&s);
+    stop_pipeline(&s);
+    open_speaker(app)?;
+    if was_listening { start_listening(app) } else { Ok(()) }
+}
+
+/// 设备断开、或麦克风用“系统默认”时默认麦克风换了：重新打开麦克风（设备断开过时整条链路重开）。打不开就记下原因，下次检查再试。
 /// 输出用“系统默认”时不用管：cpal 打开的默认输出会自己跟着系统切换。
 fn device_check(app: &AppHandle) {
     let s = app.state::<AppState>();
     if !s.want.load(Ordering::Acquire) {
         return;
     }
-    let running = s.pipeline.lock().unwrap().is_some();
-    let need = !running || s.device_lost.load(Ordering::Acquire) || {
+    let need = !listening(&s) || s.device_lost.load(Ordering::Acquire) || {
         let follow_default = s.settings.lock().unwrap().input.is_empty();
-        follow_default && audio::default_id(true) != s.defaults.lock().unwrap().0
+        follow_default && audio::default_id(true) != *s.default_input.lock().unwrap()
     };
     if !need {
         return;
     }
     let before = s.waiting.lock().unwrap().clone();
-    stop_pipeline(&s);
-    let now = match start_pipeline(app) {
+    let now = match start_listening(app) {
         Ok(()) => {
             // 重开期间用户点了停止
             if !s.want.load(Ordering::Acquire) {
-                stop_pipeline(&s);
+                stop_listening(&s);
             }
             None
         }
@@ -494,6 +562,26 @@ fn device_check(app: &AppHandle) {
     // 只在等待状态变了时通知界面：每 2 秒刷新一次会打断正在设置里选设备的用户
     if before != now {
         let _ = app.emit("state", ());
+    }
+}
+
+/// 置顶时也跟着切换桌面空间，始终留在屏幕上。
+fn pin_window(w: &tauri::WebviewWindow, on: bool) {
+    let _ = w.set_always_on_top(on);
+    let _ = w.set_visible_on_all_workspaces(on);
+}
+
+/// 红绿灯只留关闭：小窗口里少占一点顶栏。
+#[cfg(target_os = "macos")]
+fn only_close_button(w: &tauri::WebviewWindow) {
+    use objc2_app_kit::{NSWindow, NSWindowButton};
+    let Ok(ptr) = w.ns_window() else { return };
+    // SAFETY: Tauri 给的是这个窗口的 NSWindow 指针，窗口在这里还活着；setup 在主线程上调用
+    let ns = unsafe { &*(ptr as *const NSWindow) };
+    for b in [NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+        if let Some(button) = ns.standardWindowButton(b) {
+            button.setHidden(true);
+        }
     }
 }
 
@@ -515,18 +603,23 @@ async fn save_settings(app: AppHandle, settings: Settings) -> Result<Snapshot, S
     if old.overlay_port != settings.overlay_port {
         start_overlay(&app).await;
     }
-    let running = s.pipeline.lock().unwrap().is_some();
-    if running {
-        if old.restart_part() != settings.restart_part() {
-            stop_pipeline(&s);
-            start_pipeline(&app)?;
-        } else if let Some(p) = s.pipeline.lock().unwrap().as_ref() {
-            if old.voice_config() != settings.voice_config() {
-                p.set_voice(settings.voice_config());
-            }
-            if old.monitor_gain() != settings.monitor_gain() {
-                p.set_monitor_volume(settings.monitor_gain());
-            }
+    if old.always_on_top != settings.always_on_top
+        && let Some(w) = app.get_webview_window("main")
+    {
+        pin_window(&w, settings.always_on_top);
+    }
+    let open = s.pipeline.lock().unwrap().is_some();
+    if open && old.speak_part() != settings.speak_part() {
+        reopen(&app)?;
+    } else if listening(&s) && old.listen_part() != settings.listen_part() {
+        start_listening(&app)?;
+    }
+    if let Some(p) = s.pipeline.lock().unwrap().as_ref() {
+        if old.voice_config() != settings.voice_config() {
+            p.set_voice(settings.voice_config());
+        }
+        if old.monitor_gain() != settings.monitor_gain() {
+            p.set_monitor_volume(settings.monitor_gain());
         }
     }
     Ok(snapshot_of(&s))
@@ -563,15 +656,21 @@ fn clear_api_key(state: State<'_, AppState>, provider: String) -> Result<(), Str
     Ok(())
 }
 
-/// 登录状态变了：正在运行的链路要用新的登录重建。
+/// 登录状态变了：用到 Google 的部分要用新的登录重建。
 fn restart_if_running(app: &AppHandle) -> Result<(), String> {
     let s = app.state::<AppState>();
-    let uses_google = s.settings.lock().unwrap().providers_in_use().iter().any(|p| matches!(p.auth, AuthKind::Google));
-    if uses_google && s.pipeline.lock().unwrap().is_some() {
-        stop_pipeline(&s);
-        start_pipeline(app)?;
+    let (tts_google, stt_google) = {
+        let st = s.settings.lock().unwrap();
+        let google = |p: &Provider| matches!(p.auth, AuthKind::Google);
+        (google(st.tts_provider()), google(st.stt_provider()))
+    };
+    if tts_google && s.pipeline.lock().unwrap().is_some() {
+        reopen(app)
+    } else if stt_google && listening(&s) {
+        start_listening(app)
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 /// 存下 Google 登录，换掉缓存的 token。
@@ -604,7 +703,7 @@ async fn google_login_gcloud(app: AppHandle) -> Result<Snapshot, String> {
 
 /// 退出 Google 登录。不撤销 refresh token：它是从 gcloud 借来的，撤销会让 gcloud 也失效。
 #[tauri::command]
-fn google_logout(app: AppHandle) -> Result<(), String> {
+async fn google_logout(app: AppHandle) -> Result<(), String> {
     let s = app.state::<AppState>();
     remove_file(&google_login_path(&s.key_dir)).map_err(|e| format!("退出失败：{e}"))?;
     *s.google_login.lock().unwrap() = None;
@@ -615,34 +714,36 @@ fn google_logout(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn start(app: AppHandle) -> Result<(), String> {
     let s = app.state::<AppState>();
-    if s.pipeline.lock().unwrap().is_some() {
-        return Ok(());
+    if !listening(&s) {
+        start_listening(&app)?;
     }
-    start_pipeline(&app)?;
     s.want.store(true, Ordering::Release);
     Ok(())
 }
 
+/// 关麦克风。已经排队的句子照常读完。
 #[tauri::command]
 fn stop(state: State<'_, AppState>) {
     state.want.store(false, Ordering::Release);
     *state.waiting.lock().unwrap() = None;
-    stop_pipeline(&state);
+    stop_listening(&state);
 }
 
-/// 打字输入，或重试读失败的句子。
+/// 打字输入，或重试读失败的句子。不需要开麦克风：朗读部分没开就先打开。
+/// 打开朗读部分会起 tokio 任务，所以是 async 命令，不在主线程上跑。
 #[tauri::command]
-fn say(state: State<'_, AppState>, text: String) -> Result<(), String> {
+async fn say(app: AppHandle, text: String) -> Result<(), String> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(());
     }
-    match state.pipeline.lock().unwrap().as_ref() {
+    ensure_speaker(&app)?;
+    match app.state::<AppState>().pipeline.lock().unwrap().as_ref() {
         Some(p) => {
             p.say(text.to_string());
             Ok(())
         }
-        None => Err("先点开始".into()),
+        None => Err("朗读没有打开".into()),
     }
 }
 
@@ -794,7 +895,7 @@ fn main() {
                 pipeline: Mutex::new(None),
                 want: AtomicBool::new(false),
                 device_lost: AtomicBool::new(false),
-                defaults: Mutex::new(Default::default()),
+                default_input: Mutex::new(String::new()),
                 waiting: Mutex::new(None),
                 run: AtomicU64::new(0),
                 held: Arc::new(AtomicBool::new(false)),
@@ -823,6 +924,9 @@ fn main() {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
                 app.listen_any("test-report", |e| println!("[test] {}", e.payload()));
             } else if let Some(w) = app.get_webview_window("main") {
+                pin_window(&w, handle.state::<AppState>().settings.lock().unwrap().always_on_top);
+                #[cfg(target_os = "macos")]
+                only_close_button(&w);
                 w.show()?;
             }
             Ok(())

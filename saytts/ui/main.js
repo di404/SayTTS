@@ -14,6 +14,11 @@ const rows = new Map();
 let lostCount = 0;
 let lastProblem = "";
 
+// 窗口高度分三档，和 style.css 里的两个高度保持一致：
+// compact 是紧凑布局（小录音按钮，电平条嵌在输入框里），single 是只剩一行
+const compact = matchMedia("(max-height: 339px)");
+const single = matchMedia("(max-height: 85px)");
+
 if (/Mac/.test(navigator.platform)) document.body.classList.add("mac");
 // 区分键盘和鼠标操作，下拉框的焦点环只给键盘用户看
 document.addEventListener("keydown", (e) => { if (e.key === "Tab") document.body.classList.add("kbd"); });
@@ -24,6 +29,7 @@ document.addEventListener("mousedown", () => document.body.classList.remove("kbd
 function showError(msg) {
   $("error").textContent = msg || "";
   $("error").hidden = !msg;
+  $("error").title = msg || "";
 }
 $("error").addEventListener("click", () => showError(""));
 
@@ -78,6 +84,8 @@ function render(s) {
   $("listen").hidden = !st.monitor;
   $("listen").setAttribute("aria-pressed", String(!st.monitor_muted));
   $("listen").title = st.monitor_muted ? "监听已关" : "监听中";
+  $("pin").setAttribute("aria-pressed", String(st.always_on_top));
+  $("pin").title = st.always_on_top ? "取消置顶" : "窗口置顶";
   $("model").replaceChildren(...s.models.map((m) => new Option(m, m)));
   $("model").value = s.voice.model;
   setValue($("vocabulary"), st.vocabulary.join("，"));
@@ -96,7 +104,6 @@ function render(s) {
   setValue($("port"), st.overlay_port);
 
   setRunning(s.running || s.want);
-  if (s.want && !s.running) setStatus("等待设备", "wait", s.waiting);
   $("badge").hidden = !(missing.length || s.hotkey_error || s.overlay_error);
   if (missing.some((a) => a.kind === "key") || s.overlay_error) $("advanced").open = true;
   // 同一个问题只弹一次，用户点掉后刷新不再弹出来
@@ -281,6 +288,11 @@ $("listen").addEventListener("click", () => {
   save();
 });
 
+$("pin").addEventListener("click", () => {
+  snap.settings.always_on_top = !snap.settings.always_on_top;
+  save();
+});
+
 for (const b of document.querySelectorAll(".seg button")) {
   b.addEventListener("click", () => {
     mode = b.dataset.mode;
@@ -362,14 +374,9 @@ $("preview").addEventListener("click", async () => {
 
 // ---------------------------------------------------------------- 开始 / 停止
 
-function setStatus(text, cls, title) {
-  $("status").textContent = text;
-  $("status").title = title || "";
-  $("dot").className = `dot ${cls || ""}`;
-}
-
+// 开着麦克风时按钮变成停止图标，周围的电平随说话起伏，不另外显示连接状态：
+// 转写连不上时音频会先攒着，连上后再送；真丢了句子会在列表里报出来
 function setRunning(on) {
-  const was = $("run").classList.contains("on");
   const label = on ? "停止" : "开始";
   $("run-label").textContent = label;
   $("run").setAttribute("aria-label", label);
@@ -377,13 +384,9 @@ function setRunning(on) {
   $("run").classList.toggle("on", on);
   $("stage").classList.toggle("on", on);
   if (!on) {
-    setStatus("未开始");
     resetMeter();
-    $("interim").textContent = "";
-    $("ptt").hidden = true;
+    setInterim("");
     updateRows();
-  } else if (!was) {
-    setStatus("连接中", "wait");
   }
 }
 
@@ -504,7 +507,8 @@ function drawMeter() {
   // 柱子从按钮两侧向外排开，靠近按钮的长，越往外越短
   const btn = $("run");
   const cx = w / 2;
-  const inner = btn.offsetWidth / 2 + 14;
+  // 迷你窗口里电平条单独放在输入框右端，从中间向两边排开
+  const inner = compact.matches ? GAP / 2 : btn.offsetWidth / 2 + 14;
   const m = Math.max(1, Math.floor((cx - inner + GAP) / (BAR + GAP)));
   if (vis.jitter.length !== m * 2) {
     vis.jitter = Array.from({ length: m * 2 }, Math.random);
@@ -533,6 +537,15 @@ function drawMeter() {
 
 window.addEventListener("resize", drawMeter);
 requestAnimationFrame(drawMeter); // 没开始时也画出一排最短的柱子
+
+// 正在说的话：显示在记录底部；记录区放不下一行时，输入框空着就显示在输入框里
+const SAY_HINT = $("say").placeholder;
+function setInterim(text) {
+  $("interim").textContent = text;
+  const live = !!text && $("scroller").clientHeight < 28;
+  $("say").placeholder = live ? text : SAY_HINT;
+  $("say").classList.toggle("live", live);
+}
 
 function row(id, text) {
   const k = `${run}:${id}`;
@@ -584,17 +597,11 @@ function updateRows() {
   updateEmpty();
 }
 
-// 还没有任何句子时录音按钮居中；第一句出来后沉到底部，把空间让给列表
-// 过渡动画的回调是异步执行的，所以按目标状态判断，不看当前 class
-let emptyTarget = true;
+// 还没有任何句子时录音按钮居中；第一句出来后沉到底部，把空间让给列表。
+// 不用 View Transitions 做动画：过渡期间页面显示的是截下来的旧画面，
+// 窗口在后台时动画走不完，界面会一直停在旧画面上，新句子和状态都不再显示
 function updateEmpty() {
-  const empty = !rows.size && !$("interim").textContent;
-  if (empty === emptyTarget) return;
-  emptyTarget = empty;
-  const home = $("home");
-  const apply = () => home.classList.toggle("empty", emptyTarget);
-  if (document.startViewTransition && !home.hidden) document.startViewTransition(apply).finished.catch(() => {});
-  else apply();
+  $("home").classList.toggle("empty", !rows.size && !$("interim").textContent);
 }
 
 // 清空读完、停止、失败的句子；还在合成或播放的留着
@@ -616,30 +623,26 @@ function follow(change) {
 }
 
 function onEvent(ev) {
+  // 朗读部分重新打开：句子编号从 1 重新开始
   if (ev.type === "started") {
     if (ev.run <= run) return;
     run = ev.run;
     // 上一次没读完的句子不会再有结果
     for (const li of rows.values()) if (isActive(li)) mark(li, "stop", "已停止");
-    setRunning(true);
-    setStatus("连接中", "wait");
-    if (lastProblem) { showError(""); lastProblem = ""; } // 设备恢复了
     return;
   }
   if (ev.run !== run) return;
   switch (ev.type) {
-    case "stt_connected":
-      setStatus("已连接", "ok");
-      break;
-    case "stt_disconnected":
-      setStatus("重连中", "bad", ev.reason);
+    case "listening":
+      setRunning(true);
+      if (lastProblem) { showError(""); lastProblem = ""; } // 设备恢复了
       break;
     case "interim":
-      follow(() => ($("interim").textContent = ev.text));
+      follow(() => setInterim(ev.text));
       updateEmpty();
       break;
     case "final":
-      $("interim").textContent = "";
+      setInterim("");
       break;
     case "added":
       mark(row(ev.id, ev.text), "busy", "合成中");
@@ -684,7 +687,8 @@ function onEvent(ev) {
       mark(newRow(`lost:${++lostCount}`, `一句话没转写出来（${(ev.ms / 1000).toFixed(1)} 秒），转写服务一直连不上`), "lost", "已丢失");
       break;
     case "device_lost":
-      setStatus("设备断开，正在重新打开", "wait", ev.message);
+      lastProblem = `设备断开，正在重新打开：${ev.message}`; // 重新打开后自动消失
+      showError(lastProblem);
       break;
     case "error":
       showError(ev.message);
@@ -695,10 +699,32 @@ function onEvent(ev) {
 listen("pipeline", (e) => onEvent(e.payload));
 // 设备断开后后台自动重开，状态变了就刷新
 listen("state", refresh);
-listen("ptt", (e) => {
-  $("ptt").hidden = !e.payload;
-});
 
 // 插拔设备后回到窗口时刷新列表
 window.addEventListener("focus", refresh);
+
+// ---------------------------------------------------------------- 窗口大小
+
+// 拖矮窗口时记录区保持贴底：留下的是最新的几句，而不是最早的
+let stick = true;
+$("scroller").addEventListener("scroll", () => {
+  const el = $("scroller");
+  stick = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+});
+new ResizeObserver(() => {
+  const el = $("scroller");
+  if (stick) el.scrollTop = el.scrollHeight;
+  setInterim($("interim").textContent);
+}).observe($("scroller"));
+
+compact.addEventListener("change", drawMeter);
+single.addEventListener("change", () => {
+  if (single.matches && !$("settings").hidden) closeSettings(); // 一行放不下设置页
+  if (single.matches) $("say").focus();
+});
+// 矮窗口切回来就能直接打字
+window.addEventListener("focus", () => {
+  if (compact.matches && $("settings").hidden) $("say").focus();
+});
+
 refresh().then(loadOwnVoices);

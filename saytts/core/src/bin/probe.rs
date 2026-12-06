@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use saytts_core::{
     audio,
     endpointer::{Endpointer, FRAME, Mode},
-    pipeline::{Config, Event, Input, Pipeline, Sink},
+    pipeline::{Event, Input, ListenConfig, Pipeline, Sink, SpeakConfig},
     backend::{self, Auth, AuthKind, Creds, Provider},
     google,
     net::HttpKit,
@@ -340,24 +340,27 @@ async fn e2e_cmd(engine: Arc<dyn Tts>, stt: Arc<dyn Stt>, p: &Provider, args: &A
     let out_dir = PathBuf::from(args.get("out", "target/probe"));
     let input = out_dir.join("e2e-in.wav");
     wav::write_mono(&input, &seq, STT_RATE)?;
-    let cfg = Config {
-        input: Input::Wav(input),
+    let speak = SpeakConfig {
         output: Sink::Wav(out_dir.join("e2e-out.wav")),
         monitor: None,
-        mode: Mode::Auto,
-        gate_ms,
-        max_ms: 0,
         voice: {
             let d = p.default_voice().context("这个平台不能朗读")?;
             VoiceConfig { model: args.get("model", &d.model), voice: args.get("voice", &d.voice) }
         },
-        vocabulary: vocab(args),
         monitor_volume: 1.0,
+    };
+    let listen = ListenConfig {
+        input: Input::Wav(input),
+        mode: Mode::Auto,
+        gate_ms,
+        max_ms: 0,
+        vocabulary: vocab(args),
         echo_gate: false,
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let t0 = Instant::now();
-    let pipeline = Pipeline::start(engine, stt, cfg, Default::default(), tx)?;
+    let mut pipeline = Pipeline::start(engine, speak, tx)?;
+    pipeline.listen(stt, listen, Default::default())?;
     let mut ends = Vec::new();
     let mut finals = Vec::new();
     let mut plays = Vec::new();

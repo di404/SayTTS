@@ -1,4 +1,7 @@
 //! 整条链路：麦克风 → 断句 → 转写 → 朗读队列 → 输出设备。
+//!
+//! 朗读部分（输出设备和朗读队列）和收音部分（麦克风、断句、转写）分开开关：
+//! 打字朗读不需要开麦克风，关掉麦克风时已经排队的句子照常读完。
 
 use std::{
     path::PathBuf,
@@ -16,7 +19,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::{
-    audio::{self, Capture, Output, Volume},
+    audio::{self, Activity, Capture, Output, Volume},
     endpointer::{Endpointer, FRAME, Mode},
     queue::{QueueEvent, SpeechQueue, VoiceConfig},
     resample::Resampler,
@@ -40,19 +43,24 @@ pub enum Sink {
     Wav(PathBuf),
 }
 
-pub struct Config {
-    pub input: Input,
+/// 朗读部分的设置。
+pub struct SpeakConfig {
     pub output: Sink,
     pub monitor: Option<Sink>,
+    pub voice: VoiceConfig,
+    /// 监听音量，0.0–1.0。
+    pub monitor_volume: f32,
+}
+
+/// 收音部分的设置。
+pub struct ListenConfig {
+    pub input: Input,
     pub mode: Mode,
     pub gate_ms: u32,
     /// 自动断句时一句最长多少毫秒，0 表示不限。
     pub max_ms: u32,
-    pub voice: VoiceConfig,
     /// 专有名词表，发给转写服务。
     pub vocabulary: Vec<String>,
-    /// 监听音量，0.0–1.0。
-    pub monitor_volume: f32,
     /// 监听出声时不收音（半双工）：防止外放的朗读被麦克风收进去再读一遍，代价是这段时间说的话会丢。
     pub echo_gate: bool,
 }
@@ -61,7 +69,10 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Started { input: String, output: String, monitor: Option<String> },
+    /// 朗读部分打开了输出设备。句子编号从这里起重新从 1 开始。
+    Started { output: String, monitor: Option<String> },
+    /// 麦克风打开了。
+    Listening { input: String },
     SttConnected,
     SttDisconnected { reason: String },
     SpeechStart,
@@ -85,25 +96,31 @@ pub enum Event {
 pub struct Pipeline {
     queue: SpeechQueue,
     monitor_volume: Option<Volume>,
+    /// 监听设备正在出声
+    echo: Option<Activity>,
+    events: mpsc::UnboundedSender<Event>,
+    listener: Option<Listener>,
+}
+
+/// 麦克风、断句和转写。丢掉就停止收音、关掉转写连接。
+struct Listener {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     wav_feeder: Option<JoinHandle<()>>,
     _capture: Option<Capture>,
 }
 
+fn stream_error(events: &mpsc::UnboundedSender<Event>) -> impl Fn(audio::StreamError) + Clone + Send + 'static {
+    let tx = events.clone();
+    move |e: audio::StreamError| {
+        let _ = tx.send(if e.lost { Event::DeviceLost { message: e.message } } else { Event::Error { message: e.message } });
+    }
+}
+
 impl Pipeline {
-    /// 需要在 tokio 运行时里调用。`held` 是按键说话的按键状态。
-    pub fn start(
-        tts: Arc<dyn Tts>,
-        stt: Arc<dyn Stt>,
-        cfg: Config,
-        held: Arc<AtomicBool>,
-        events: mpsc::UnboundedSender<Event>,
-    ) -> Result<Self> {
-        let err_tx = events.clone();
-        let on_error = move |e: audio::StreamError| {
-            let _ = err_tx.send(if e.lost { Event::DeviceLost { message: e.message } } else { Event::Error { message: e.message } });
-        };
+    /// 打开输出设备和朗读队列，不开麦克风。需要在 tokio 运行时里调用。
+    pub fn start(tts: Arc<dyn Tts>, cfg: SpeakConfig, events: mpsc::UnboundedSender<Event>) -> Result<Self> {
+        let on_error = stream_error(&events);
         let open = |s: &Sink| -> Result<Output> {
             match s {
                 Sink::Device(id) => Output::open(id, tts.rate(), on_error.clone()),
@@ -123,12 +140,53 @@ impl Pipeline {
         });
         let (out_name, mon_name) = (live.name.clone(), monitor.as_ref().map(|m| m.name.clone()));
         let monitor_volume = monitor.as_ref().map(Output::volume);
-        let echo = monitor.as_ref().filter(|_| cfg.echo_gate).map(Output::activity);
+        let echo = monitor.as_ref().map(Output::activity);
         if let Some(v) = &monitor_volume {
             v.set(cfg.monitor_volume);
         }
 
-        // 先打开所有设备，再连转写服务（按连接时长计费）：设备打不开时不白连一次
+        let (qtx, mut qrx) = mpsc::unbounded_channel();
+        let queue = SpeechQueue::start(tts, cfg.voice, live, monitor, qtx);
+        let ev = events.clone();
+        tokio::spawn(async move {
+            while let Some(e) = qrx.recv().await {
+                let _ = ev.send(match e {
+                    QueueEvent::Added { id, text } => Event::Added { id, text },
+                    QueueEvent::Playing { id, text } => Event::Playing { id, text },
+                    QueueEvent::Done { id, stall_ms } => Event::Done { id, stall_ms },
+                    QueueEvent::Failed { id, error } => Event::Failed { id, error },
+                    QueueEvent::Stopped { id } => Event::Stopped { id },
+                    QueueEvent::Cleared => Event::Cleared,
+                });
+            }
+        });
+
+        let _ = events.send(Event::Started { output: out_name, monitor: mon_name });
+        if let Some(message) = warning {
+            let _ = events.send(Event::Error { message });
+        }
+        Ok(Self { queue, monitor_volume, echo, events, listener: None })
+    }
+
+    pub fn listening(&self) -> bool {
+        self.listener.is_some()
+    }
+
+    /// 关掉麦克风和转写。排队的句子照常读完。
+    pub fn unlisten(&mut self) {
+        self.listener = None;
+    }
+
+    /// 打开麦克风，转写的定稿进朗读队列。已经在收音时先关掉原来的。需要在 tokio 运行时里调用。
+    /// `held` 是按键说话的按键状态。
+    pub fn listen(&mut self, stt: Arc<dyn Stt>, cfg: ListenConfig, held: Arc<AtomicBool>) -> Result<()> {
+        self.listener = None;
+        let events = self.events.clone();
+        let on_error = stream_error(&events);
+        let echo = self.echo.clone().filter(|_| cfg.echo_gate);
+        let queue = self.queue.clone();
+
+        // 先打开麦克风，再连转写服务（按连接时长计费）：设备打不开时不白连一次
         // 输入：声卡回调或 WAV 线程把音频交给处理线程
         let stop = Arc::new(AtomicBool::new(false));
         let (atx, arx) = std_mpsc::channel::<Vec<f32>>();
@@ -166,23 +224,6 @@ impl Pipeline {
         };
         drop(atx);
 
-        // 朗读队列
-        let (qtx, mut qrx) = mpsc::unbounded_channel();
-        let queue = SpeechQueue::start(tts.clone(), cfg.voice.clone(), live, monitor, qtx);
-        let ev = events.clone();
-        tokio::spawn(async move {
-            while let Some(e) = qrx.recv().await {
-                let _ = ev.send(match e {
-                    QueueEvent::Added { id, text } => Event::Added { id, text },
-                    QueueEvent::Playing { id, text } => Event::Playing { id, text },
-                    QueueEvent::Done { id, stall_ms } => Event::Done { id, stall_ms },
-                    QueueEvent::Failed { id, error } => Event::Failed { id, error },
-                    QueueEvent::Stopped { id } => Event::Stopped { id },
-                    QueueEvent::Cleared => Event::Cleared,
-                });
-            }
-        });
-
         // 转写：定稿直接进朗读队列
         let (stx, mut srx) = mpsc::unbounded_channel();
         let transcriber = Transcriber::start(stt.as_ref(), cfg.vocabulary.clone(), stx);
@@ -204,7 +245,7 @@ impl Pipeline {
 
 
         let mut ep = Endpointer::new(cfg.mode, cfg.gate_ms, cfg.max_ms);
-        let (stop2, ev, q) = (stop.clone(), events.clone(), queue.clone());
+        let (stop2, ev, q) = (stop.clone(), events.clone(), queue);
         let worker = std::thread::Builder::new().name("audio-process".into()).spawn(move || {
             let mut rs = Resampler::new(rate, STT_RATE);
             let mut pending: Vec<f32> = Vec::new();
@@ -257,14 +298,11 @@ impl Pipeline {
             }
         })?;
 
-        let _ = events.send(Event::Started { input: in_name, output: out_name, monitor: mon_name });
-        if let Some(message) = warning {
-            let _ = events.send(Event::Error { message });
-        }
-        Ok(Self { queue, monitor_volume, stop, worker: Some(worker), wav_feeder, _capture: capture })
+        let _ = events.send(Event::Listening { input: in_name });
+        self.listener = Some(Listener { stop, worker: Some(worker), wav_feeder, _capture: capture });
+        Ok(())
     }
 
-    /// 停止正在读的句子并清空队列。
     /// 停掉一句，其余照常朗读。
     pub fn skip_speech(&self, id: u64) {
         self.queue.skip(id);
@@ -288,6 +326,13 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        self.listener = None;
+        self.queue.stop();
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(h) = self.wav_feeder.take() {
             let _ = h.join();
@@ -296,6 +341,5 @@ impl Drop for Pipeline {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
-        self.queue.stop();
     }
 }

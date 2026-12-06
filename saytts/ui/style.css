@@ -95,33 +95,19 @@ input:focus, select:focus-visible, button:focus-visible { outline: 2px solid var
   box-shadow: 0 0 0 2px var(--bg);
 }
 
-/* macOS 用透明标题栏：顶栏左边让出红绿灯 */
-.mac .top, .mac .sheet-top { padding-left: 84px; }
+/* macOS 用透明标题栏，红绿灯只留关闭按钮：顶栏左边给它让出位置 */
+.mac .top, .mac .sheet-top { padding-left: 40px; }
 
 /* ---------------------------------------------------------------- 主界面 */
 
 .home { height: 100%; display: flex; flex-direction: column; }
 
-.top { flex: none; display: flex; align-items: center; gap: 8px; height: 46px; padding: 0 10px 0 16px; }
-.status { flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12.5px; }
-.status #status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--faint); transition: background 200ms; }
-.dot.ok { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 18%, transparent); }
-.dot.wait { background: var(--wait); animation: pulse 1.2s ease-in-out infinite; }
-.dot.bad { background: var(--bad); animation: pulse 1.2s ease-in-out infinite; }
-@keyframes pulse { 50% { opacity: 0.35; } }
-.ptt {
-  flex: none;
-  padding: 1px 8px;
-  border-radius: 10px;
-  background: var(--accent);
-  color: var(--on-accent);
-  font-size: 11.5px;
-  font-weight: 600;
-}
+.top { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 8px; height: 46px; padding: 0 10px 0 16px; }
 .tools { flex: none; display: flex; align-items: center; gap: 2px; }
 #listen[aria-pressed="true"] { color: var(--accent); }
 #listen[aria-pressed="true"] .slash { display: none; }
+#pin[aria-pressed="true"] { color: var(--accent); }
+#pin[aria-pressed="true"] svg { fill: currentColor; }
 
 .error {
   flex: none;
@@ -255,7 +241,7 @@ input:focus, select:focus-visible, button:focus-visible { outline: 2px solid var
 @keyframes blink { 50% { opacity: 0; } }
 
 /* 底部：录音舞台 + 输入栏。还没有内容时舞台居中，有内容后沉到底部 */
-.dock { flex: none; display: flex; flex-direction: column; view-transition-name: dock; }
+.dock { flex: none; display: flex; flex-direction: column; }
 .stage {
   position: relative;
   flex: none;
@@ -325,7 +311,6 @@ input:focus, select:focus-visible, button:focus-visible { outline: 2px solid var
   border-radius: 12px;
   background: var(--panel);
   box-shadow: var(--shadow);
-  view-transition-name: say;
   transition: border-color 120ms, box-shadow 120ms;
 }
 .say:has(input:focus) { border-color: color-mix(in srgb, var(--accent) 55%, transparent); box-shadow: 0 0 0 3px var(--accent-soft); }
@@ -372,7 +357,6 @@ input:focus, select:focus-visible, button:focus-visible { outline: 2px solid var
 .kbd .voice:has(select:focus) { box-shadow: 0 0 0 2px var(--accent); }
 .voice .caret { opacity: 0.7; }
 
-::view-transition-group(dock), ::view-transition-group(say) { animation-duration: 320ms; animation-timing-function: var(--ease); }
 
 /* ---------------------------------------------------------------- 设置 */
 
@@ -404,6 +388,108 @@ details summary { list-style: none; cursor: pointer; display: flex; align-items:
 details summary::-webkit-details-marker { display: none; }
 details summary::after { content: "›"; margin: 10px 0 0 2px; color: var(--muted); transition: transform 120ms; }
 details[open] summary::after { transform: rotate(90deg); }
+
+/* ---------------------------------------------------------------- 矮窗口
+   窗口高度分三档，每档在自己的范围里怎么拖都排得下：
+   - 340px 及以上：完整界面，大录音按钮。
+   - 86–339px：紧凑。顶栏、能放几行放几行的记录、底部一行（小录音按钮 + 输入框，电平条嵌在输入框右端）。
+   - 85px 及以下：单行，和红绿灯对齐。
+   两个高度和 main.js 里的 compact / single 保持一致 */
+
+html, body { overflow: hidden; }
+
+@media (max-height: 339px) {
+  .home .feed, .home.empty .feed {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 0 10px 6px;
+    container-type: size;
+    /* 顶部渐隐：被裁掉一半的旧句子看起来是滚出去的记录 */
+    -webkit-mask-image: linear-gradient(to bottom, transparent, #000 16px);
+    mask-image: linear-gradient(to bottom, transparent, #000 16px);
+  }
+  .home.empty .setup { margin: auto; }
+  .log li { padding: 5px 10px; }
+  .log .text, .interim { font-size: 13.5px; }
+  .interim:not(:empty) { padding: 5px 10px; }
+
+  .home .dock, .home.empty .dock {
+    position: relative;
+    flex: none;
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    padding: 0 12px 10px 14px;
+  }
+  .home .stage, .home.empty .stage { position: static; flex: none; height: auto; padding: 0; border: 0; }
+  .home .run { width: 30px; height: 30px; box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 30%, transparent); }
+  .home .run .i-mic { width: 16px; height: 16px; }
+  .home .run .i-stop { width: 11px; height: 11px; }
+  .home .run.on {
+    box-shadow:
+      0 0 0 1px var(--line),
+      0 0 0 calc(2px + var(--lvl) * 5px) var(--accent-soft);
+  }
+  .home .say { flex: 1; min-width: 0; margin: 0; padding: 1px; border-radius: 9px; box-shadow: none; }
+  .home .say input { padding: 5px 9px; font-size: 13px; }
+
+  /* 电平条嵌在输入框右端，开麦克风后才出现 */
+  .home .meter {
+    position: absolute;
+    z-index: 1;
+    right: 22px;
+    top: calc(50% - 5px);
+    width: 42px;
+    height: 16px;
+    transform: translateY(-50%);
+  }
+  .home:has(.stage.on) .say input { padding-right: 58px; }
+  .home .say input.live::placeholder { color: var(--muted); }
+
+  /* 错误浮在输入框上方，点一下消失，不挤占记录 */
+  .home .error {
+    position: absolute;
+    z-index: 2;
+    left: 12px;
+    right: 12px;
+    bottom: 50px;
+    margin: 0;
+    padding: 6px 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-shadow: var(--shadow);
+  }
+  .home { position: relative; }
+
+  /* 放不下一行时整块不显示，免得只露出半截字 */
+  @container (max-height: 26px) {
+    .log, .interim, .setup { visibility: hidden; }
+  }
+}
+
+@media (max-height: 85px) {
+  .home, .home.empty {
+    flex-direction: row;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 0 8px 0 16px;
+  }
+  .mac .home { padding-left: 40px; }
+  .home .top { display: contents; }
+  .home .tools { order: 2; height: 46px; }
+  .home .voice { margin-right: 0; }
+  .home #clear, .home #listen, .home #open-settings, .home .feed, .home.empty .feed { display: none; }
+
+  .home .dock, .home.empty .dock { order: 1; flex: 1; min-width: 0; gap: 8px; height: 46px; padding: 0; }
+  .home .run { width: 28px; height: 28px; }
+  .home .run .i-mic { width: 15px; height: 15px; }
+  .home .meter { right: 10px; top: 50%; }
+
+  .home .error { top: 8px; bottom: auto; left: 16px; right: 8px; }
+  .mac .home .error { left: 40px; }
+}
 
 .bad { border-color: var(--bad) !important; }
 [hidden] { display: none !important; }

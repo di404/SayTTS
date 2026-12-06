@@ -8,12 +8,8 @@
 <script src="main.js" defer></script>
 </head>
 <body>
-<main id="home" class="home empty">
+<main id="home" class="home empty" data-tauri-drag-region>
   <header class="top" data-tauri-drag-region>
-    <div class="status" data-tauri-drag-region>
-      <span id="dot" class="dot"></span><span id="status">未开始</span>
-      <span id="ptt" class="ptt" hidden>说话中</span>
-    </div>
     <div class="tools">
       <label class="voice" title="声音">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>
@@ -25,6 +21,9 @@
       </button>
       <button id="listen" class="icon" type="button" aria-label="监听" title="监听" hidden>
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/><path class="slash" d="M3 3l18 18"/></svg>
+      </button>
+      <button id="pin" class="icon" type="button" aria-label="窗口置顶" title="窗口置顶" aria-pressed="false">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 3h6l-1 6 3 3.5V15H7v-2.5L10 9z"/></svg>
       </button>
       <button id="open-settings" class="icon" type="button" aria-label="设置" title="设置">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -44,8 +43,8 @@
     <p id="interim" class="interim"></p>
   </section>
 
-  <footer class="dock">
-    <div id="stage" class="stage">
+  <footer class="dock" data-tauri-drag-region>
+    <div id="stage" class="stage" data-tauri-drag-region>
       <canvas id="meter" class="meter" aria-hidden="true"></canvas>
       <button id="run" class="run" type="button" aria-label="开始" title="开始">
         <svg class="i-mic" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>

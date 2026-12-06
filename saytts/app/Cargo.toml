@@ -15,6 +15,10 @@ tauri-plugin-global-shortcut = "2.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 saytts-core = { path = "../core" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# 隐藏红绿灯里的最小化和缩放按钮
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSButton", "NSControl", "NSView", "NSResponder"] }
+
 [features]
 # 默认把 ui/ 打包进程序，cargo run 不需要前端开发服务器
 default = ["custom-protocol"]
