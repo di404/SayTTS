@@ -15,7 +15,7 @@ pub const PROVIDER: Provider = Provider {
     id: "gemini",
     name: "Gemini",
     auth: AuthKind::Google,
-    tts: Some(TtsSpec { models: &tts::MODELS, voices: &VOICES, build: |c| Ok(Arc::new(Gemini::new(c)?)) }),
+    tts: Some(TtsSpec { models: &tts::MODELS, voices: &VOICES, add_voice: false, build: |c| Ok(Arc::new(Gemini::new(c)?)) }),
     stt: None,
 };
 

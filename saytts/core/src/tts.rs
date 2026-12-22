@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow, bail};
 use futures_util::future::BoxFuture;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 /// 网络偶尔会让一个请求迟迟没有音频。一个请求发出这么久还没有音频，就在新连接上补发一个，
@@ -39,6 +39,11 @@ pub trait Tts: Send + Sync {
     fn account_voices(&self) -> BoxFuture<'static, Result<Vec<Voice>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+
+    /// 按用户粘贴的链接或 ID 查一个声音。只有 `TtsSpec::add_voice` 为真的平台实现它。
+    fn find_voice(&self, _input: String) -> BoxFuture<'static, Result<Voice>> {
+        Box::pin(async { bail!("这个平台不能按链接添加声音") })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +54,7 @@ pub struct TtsRequest {
 }
 
 /// 界面上列出的一个声音。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Voice {
     pub id: String,
     pub name: String,

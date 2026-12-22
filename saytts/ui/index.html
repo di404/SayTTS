@@ -134,6 +134,16 @@
         <label for="voice">声音</label><select id="voice"></select>
         <button id="preview" type="button">试听</button>
       </div>
+      <form id="add-voice" class="field">
+        <label for="voice-link">添加音色</label>
+        <input id="voice-link" placeholder="粘贴音色链接或 ID" autocomplete="off" spellcheck="false">
+        <button id="voice-add">添加</button>
+      </form>
+      <div id="voice-error" class="field" hidden><span class="need" role="alert"></span></div>
+      <div id="added-box" class="field vocab">
+        <span class="name">已添加</span>
+        <div id="added" class="chips added"></div>
+      </div>
       <div class="field"><label for="model">模型</label><select id="model"></select></div>
       <div class="field">
         <label for="say_key">快捷发送</label>

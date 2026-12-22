@@ -12,6 +12,7 @@ let vocab = [];
 let vocabOpen = false;
 const acctOpen = {};
 let previewing = false;
+let adding = false;
 let toastTimer = 0;
 // 第几次开始。句子编号每次从 1 起；换设置重启时上一次的事件可能晚到，只认这一次的
 let run = 0;
@@ -61,6 +62,8 @@ function fillDevices(sel, list, value, first) {
   sel.value = value;
 }
 
+const addedVoices = (s) => s.settings.added_voices[s.settings.tts_provider] ?? [];
+
 function render(s) {
   snap = s;
   const st = s.settings;
@@ -88,6 +91,8 @@ function render(s) {
   fillVoices($("voice"), s.voices, (v) => `${v.name} · ${v.desc}`, s.voice.voice);
   fillVoices($("voice-quick"), s.voices, (v) => v.name, s.voice.voice);
   fitSelect($("voice-quick"));
+
+  renderAdded(s);
 
   $("listen").hidden = !st.monitor;
   $("listen").setAttribute("aria-pressed", String(!st.monitor_muted));
@@ -532,7 +537,7 @@ async function refresh() {
   render(await call("snapshot"));
 }
 
-/** 我的声音在前，预置声音在后。选中的声音还没读到时先放一个占位，免得保存时丢掉选择。 */
+/** 我的声音和添加的声音在前，预置声音在后。选中的声音还没读到时先放一个占位，免得保存时丢掉选择。 */
 function fillVoices(sel, presets, label, current) {
   const group = (name, opts) => {
     const g = document.createElement("optgroup");
@@ -542,11 +547,73 @@ function fillVoices(sel, presets, label, current) {
   };
   const groups = [];
   if (ownVoices.length) groups.push(group("我的声音", ownVoices.map((v) => new Option(v.name, v.id))));
+  const added = snap ? addedVoices(snap).filter((v) => !ownVoices.some((o) => o.id === v.id)) : [];
+  if (added.length) groups.push(group("添加的声音", added.map((v) => new Option(v.name, v.id))));
   groups.push(group("预置声音", presets.map((v) => Object.assign(new Option(label(v), v.id), { title: v.desc }))));
-  const known = ownVoices.some((v) => v.id === current) || presets.some((v) => v.id === current);
+  const known = [...ownVoices, ...added, ...presets].some((v) => v.id === current);
   sel.replaceChildren(...(known ? [] : [new Option("我的声音", current)]), ...groups);
   sel.value = current;
 }
+
+// ---------------------------------------------------------------- 按链接添加的声音
+
+function voiceError(msg) {
+  $("voice-error").firstElementChild.textContent = msg;
+  $("voice-error").hidden = !msg;
+}
+
+function renderAdded(s) {
+  const can = s.providers.find((p) => p.id === s.settings.tts_provider).add_voice;
+  $("add-voice").hidden = !can;
+  if (!can) voiceError("");
+  $("voice-add").disabled = adding || !authView(s, s.settings.tts_provider).ready;
+  const list = addedVoices(s);
+  $("added-box").hidden = !list.length;
+  $("added").replaceChildren(...list.map((v) =>
+    el("span", { className: "chip" },
+      el("span", { className: "t", textContent: v.name }),
+      el("button", { type: "button", className: "x", ariaLabel: `删除 ${v.name}`, textContent: "×", onclick: () => removeVoice(v.id) }))));
+}
+
+/** 改添加的声音列表，同时选中 `current`，然后保存。 */
+function saveAdded(list, current) {
+  const st = snap.settings;
+  st.added_voices = { ...st.added_voices, [st.tts_provider]: list };
+  fillVoices($("voice"), snap.voices, (v) => `${v.name} · ${v.desc}`, current);
+  return save();
+}
+
+function removeVoice(id) {
+  const current = snap.voice.voice;
+  // 删掉正在用的声音时换回默认声音；自己账号里的声音删了记录也还能选
+  const gone = current === id && !ownVoices.some((v) => v.id === id);
+  saveAdded(addedVoices(snap).filter((v) => v.id !== id), gone ? snap.voices[0].id : current);
+}
+
+$("add-voice").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = $("voice-link").value.trim();
+  if (!input || adding || $("voice-add").disabled) return;
+  const provider = snap.settings.tts_provider;
+  adding = true;
+  $("voice-add").disabled = true;
+  voiceError("");
+  try {
+    const v = await invoke("find_voice", { input });
+    if (snap.settings.tts_provider !== provider) return; // 查的时候换了平台
+    const list = addedVoices(snap);
+    const listed = [...list, ...ownVoices, ...snap.voices].some((x) => x.id === v.id);
+    await saveAdded(listed ? list : [...list, v], v.id);
+    $("voice-link").value = "";
+    toast(listed ? `列表里已经有“${v.name}”，已选中` : `已添加并选中“${v.name}”`);
+  } catch (err) {
+    voiceError(String(err));
+  } finally {
+    adding = false;
+    render(snap);
+  }
+});
+$("voice-link").addEventListener("input", () => voiceError(""));
 
 // 原生下拉框按最长的选项定宽；顶栏里只按当前选中的名字定宽
 const measure = document.createElement("canvas").getContext("2d");

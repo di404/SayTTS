@@ -50,3 +50,54 @@ pub async fn account_voices(fish: &Fish) -> Result<Vec<Voice>> {
         })
         .collect())
 }
+
+/// 从链接（如 https://fish.audio/m/<id>/）或单独的 ID 里取出声音 ID：第一段恰好 32 位的十六进制。
+fn voice_id(input: &str) -> Option<&str> {
+    input.split(|c: char| !c.is_ascii_alphanumeric()).find(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// 查一个公开的或自己的声音。收藏列表用 API key 读不到，所以让用户把声音逐个贴进来。
+pub async fn find_voice(fish: &Fish, input: &str) -> Result<Voice> {
+    let id = voice_id(input).ok_or_else(|| anyhow!("没认出音色 ID，请粘贴音色页面的链接"))?;
+    let resp = fish
+        .http
+        .http
+        .get(format!("{API}/model/{id}"))
+        .header("Authorization", fish.auth())
+        .send()
+        .await
+        .map_err(|e| anyhow!("读取音色失败：{}", fish.describe(&e)))?;
+    let status = resp.status();
+    if status.as_u16() == 404 {
+        bail!("没有找到这个音色，它可能已经删除或没有公开");
+    }
+    let m: Value = resp.json().await.map_err(|e| anyhow!("读取音色失败：{}", fish.describe(&e)))?;
+    if !status.is_success() {
+        bail!("读取音色失败：HTTP {}：{}", status.as_u16(), fish.redact(m["message"].as_str().unwrap_or("")));
+    }
+    if m["type"] != "tts" || m["state"] != "trained" {
+        bail!("这个音色不能用来朗读");
+    }
+    let name = m["title"].as_str().ok_or_else(|| anyhow!("读取音色失败：没有名称"))?;
+    Ok(Voice { id: id.to_string(), name: name.to_string(), desc: String::new() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::voice_id;
+
+    #[test]
+    fn voice_id_from_link_or_bare_id() {
+        let id = "5c353fdb312f4888836a9a5680099ef0";
+        for input in [
+            id.to_string(),
+            format!("  {id}\n"),
+            format!("https://fish.audio/m/{id}/"),
+            format!("https://fish.audio/zh-CN/app/text-to-speech/?modelId={id}&v=1"),
+        ] {
+            assert_eq!(voice_id(&input), Some(id), "{input}");
+        }
+        assert_eq!(voice_id("https://fish.audio/m/123/"), None);
+        assert_eq!(voice_id(&format!("{id}ab")), None);
+    }
+}

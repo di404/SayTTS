@@ -8,9 +8,9 @@ use super::{API, Fish, voices};
 use crate::tts::{OnAudio, SpeechError, Tts, TtsRequest, Voice};
 
 const RATE: u32 = 24000;
-/// 第一个是默认模型。s2.1-pro-free 不收费，但不保证延迟；s2.1-pro 同样的音质、有延迟保证；
-/// drama-3 表现力更强，价格是 s2.1-pro 的 3 倍多。
-pub const MODELS: [&str; 3] = ["s2.1-pro-free", "s2.1-pro", "drama-3"];
+/// 第一个是默认模型。带 -free 的不收费，但不保证延迟；不带的同样的音质、有延迟保证。
+/// s3-pro 是最新一代，和 s2.1-pro 同价；drama-3 表现力更强，价格是它们的 3 倍多。
+pub const MODELS: [&str; 5] = ["s2.1-pro-free", "s3-pro-free", "s2.1-pro", "s3-pro", "drama-3"];
 
 impl Tts for Fish {
     fn rate(&self) -> u32 {
@@ -37,6 +37,11 @@ impl Tts for Fish {
         let fish = self.clone();
         Box::pin(async move { voices::account_voices(&fish).await })
     }
+
+    fn find_voice(&self, input: String) -> BoxFuture<'static, anyhow::Result<Voice>> {
+        let fish = self.clone();
+        Box::pin(async move { voices::find_voice(&fish, &input).await })
+    }
 }
 
 /// 发一个合成请求。只有收到过音频才返回 Ok。
@@ -55,7 +60,7 @@ async fn request(fish: &Fish, req: TtsRequest, fresh: bool, mut on_audio: OnAudi
     let resp = client
         .post(format!("{API}/v1/tts"))
         .header("Authorization", fish.auth())
-        // 模型名写错时服务端会默默改用 s2.1-pro，所以只发 MODELS 里的名字
+        // 模型名写错时服务端会默默改用收费的 s3-pro，所以只发 MODELS 里的名字
         .header("model", &req.model)
         .json(&body)
         .send()

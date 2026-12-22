@@ -62,6 +62,8 @@ struct Settings {
     stt_provider: String,
     /// 每个平台各自选的模型和声音，键是 Provider.id。换平台再换回来，原来的选择还在。
     voices: HashMap<String, VoiceConfig>,
+    /// 每个平台上用户按链接添加的声音，键是 Provider.id
+    added_voices: HashMap<String, Vec<Voice>>,
     /// 专有名词表
     vocabulary: Vec<String>,
     proxy: String,
@@ -91,6 +93,7 @@ impl Default for Settings {
             tts_provider: backend::default_tts().id.into(),
             stt_provider: backend::default_stt().id.into(),
             voices: HashMap::new(),
+            added_voices: HashMap::new(),
             vocabulary: Vec::new(),
             proxy: String::new(),
             overlay_port: 7788,
@@ -834,6 +837,13 @@ async fn account_voices(app: AppHandle) -> Result<Vec<Voice>, String> {
     tts.account_voices().await.map_err(|e| format!("{e:#}"))
 }
 
+/// 按链接或 ID 查当前朗读平台的一个声音。界面把结果记进设置。
+#[tauri::command]
+async fn find_voice(app: AppHandle, input: String) -> Result<Voice, String> {
+    let tts = build_tts(&app.state::<AppState>())?;
+    tts.find_voice(input).await.map_err(|e| format!("{e:#}"))
+}
+
 /// 试听：用选中的声音读一句，放到监听设备；没选监听设备时放到系统默认输出。
 #[tauri::command]
 async fn preview(app: AppHandle, voice: VoiceConfig) -> Result<(), String> {
@@ -1015,7 +1025,8 @@ fn main() {
             say,
             skip_speech,
             preview,
-            account_voices
+            account_voices,
+            find_voice
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {

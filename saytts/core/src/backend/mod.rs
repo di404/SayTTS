@@ -51,6 +51,8 @@ pub struct TtsSpec {
     pub models: &'static [&'static str],
     /// 第一个是默认声音
     pub voices: &'static [PresetVoice],
+    /// 能不能让用户粘贴链接或 ID 添加声音
+    pub add_voice: bool,
     pub build: fn(&Creds) -> Result<Arc<dyn Tts>>,
 }
 
@@ -89,7 +91,7 @@ impl Provider {
     }
 
     pub fn info(&self) -> ProviderInfo {
-        ProviderInfo { id: self.id, name: self.name, tts: self.tts.is_some(), stt: self.stt.is_some() }
+        ProviderInfo { id: self.id, name: self.name, tts: self.tts.is_some(), stt: self.stt.is_some(), add_voice: self.tts.as_ref().is_some_and(|t| t.add_voice) }
     }
 }
 
@@ -100,4 +102,5 @@ pub struct ProviderInfo {
     pub name: &'static str,
     pub tts: bool,
     pub stt: bool,
+    pub add_voice: bool,
 }

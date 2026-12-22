@@ -18,7 +18,7 @@ pub const PROVIDER: Provider = Provider {
     id: "fish",
     name: "Fish Audio",
     auth: AuthKind::Key { env: "FISH_API_KEY" },
-    tts: Some(TtsSpec { models: &tts::MODELS, voices: &voices::VOICES, build: |c| Ok(Arc::new(Fish::new(c)?)) }),
+    tts: Some(TtsSpec { models: &tts::MODELS, voices: &voices::VOICES, add_voice: true, build: |c| Ok(Arc::new(Fish::new(c)?)) }),
     stt: Some(SttSpec { build: |c| Ok(Arc::new(Fish::new(c)?)) }),
 };
 
